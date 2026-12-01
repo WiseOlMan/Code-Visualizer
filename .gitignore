@@ -6,7 +6,9 @@ data/meta.json
 data/recent.json
 data/session.json
 data/workspaces/
+data/flow-cache/
 .tmp/
 .cache/
 .vite/
 fixtures/flow-demo/repo/
+fixtures/flow-v2/repo/
