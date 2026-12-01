@@ -1428,10 +1428,10 @@ export class CodeGraphEngine extends React.Component {
       return true;
     };
 
-    // A full pairwise pass on a 1,500-file repo never finishes before the sim cools,
-    // so files stay piled in the middle. The cell grid already separated them.
-    const pairwise = ns.length <= 220;
-    for (let i = 0; pairwise && i < ns.length; i++) {
+    // Charge, link springs, and folder gravity. Same settings as ba11f31
+    // (and 848cd5f, where the cell-center pull was introduced). Charge is
+    // not capped by graph size: skipping it left large folders unsprung.
+    for (let i = 0; i < ns.length; i++) {
       const a = ns[i];
       for (let j = i + 1; j < ns.length; j++) {
         const b = ns[j];
@@ -1500,28 +1500,7 @@ export class CodeGraphEngine extends React.Component {
   // 2–3 = keep splitting large cells by the next path segment.
   buildCells(ns) {
     const groups = {};
-    const focus = !!this.state.focusOn;
-    const dirKey = (n) => {
-      const parts = String(n.id || '').split('/');
-      parts.pop();
-      return parts.join('/') || '(root)';
-    };
-    for (const n of ns) {
-      // Files that missed the repo-wide top folders would all say "(other)".
-      // In Focus, name them by their own directory instead.
-      const key = (focus && n.gkey === '(other)') ? dirKey(n) : n.gkey;
-      const list = groups[key] || [];
-      list.push(n);
-      groups[key] = list;
-    }
-    if (focus) {
-      Object.keys(groups)
-        .filter((key) => groups[key].every((n) => n.gkey === '(other)'))
-        .sort()
-        .forEach((key, i) => {
-          groups[key].color = GROUP_COLORS[i % GROUP_COLORS.length];
-        });
-    }
+    for (const n of ns) (groups[n.gkey] = groups[n.gkey] || []).push(n);
 
     const depthLimit = Math.max(0, Math.min(3, this.state.folderDepth ?? 1));
     const MISC = '\u0000misc';
@@ -1532,7 +1511,7 @@ export class CodeGraphEngine extends React.Component {
     };
 
     const partition = (prefix, members, depthLeft, isRoot) => {
-      const color = members.color || members[0].gcolor;
+      const color = members[0].gcolor;
       const label = isRoot ? prefix : shortLabel(prefix);
       const leaf = () => ({ key: prefix, label, nodes: members, color });
       if (depthLeft <= 0 || members.length < 8) return leaf();
@@ -1666,12 +1645,14 @@ export class CodeGraphEngine extends React.Component {
         y1 = Math.max(y1, n.y + e.hh);
       }
       if (!Number.isFinite(x0)) return null;
+      const pad = this.state.focusOn ? 8 : FOLDER_PAD;
+      const top = this.state.focusOn ? 14 : FOLDER_PAD + 9;
       return {
         ...cell,
-        x0: x0 - FOLDER_PAD,
-        y0: y0 - FOLDER_PAD - 9,
-        x1: x1 + FOLDER_PAD,
-        y1: y1 + FOLDER_PAD,
+        x0: x0 - pad,
+        y0: y0 - top,
+        x1: x1 + pad,
+        y1: y1 + pad,
         depth: 0,
       };
     }).filter(Boolean);
@@ -1926,15 +1907,18 @@ export class CodeGraphEngine extends React.Component {
     const boxes = [];
     ctx.save();
     ctx.textAlign = 'left';
-    ctx.font = '10px Inter, ui-sans-serif, system-ui, sans-serif';
+    ctx.textBaseline = 'alphabetic';
     for (const L of labels) {
-      ctx.font = `${L.nested ? 9 : 10}px Inter, ui-sans-serif, system-ui, sans-serif`;
-      if (ctx.measureText(L.text).width > L.w + 8) continue;
-      ctx.globalAlpha = folderFade * (L.nested ? 0.72 : 0.95);
+      const size = L.nested ? 15 : 17;
+      ctx.font = `400 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
+      if (ctx.measureText(L.text).width > L.w - 12) continue;
+      ctx.globalAlpha = folderFade * (L.nested ? 0.8 : 0.95);
       ctx.fillStyle = L.color;
-      ctx.fillText(L.text, L.x + 1, L.y - 4);
+      const x = L.x + 8;
+      const y = L.y + size + 2;
+      ctx.fillText(L.text, x, y);
       const lw = ctx.measureText(L.text).width;
-      boxes.push({ x0: L.x - 2, y0: L.y - 16, x1: L.x + lw + 6, y1: L.y + 4 });
+      boxes.push({ x0: x - 2, y0: y - size - 2, x1: x + lw + 6, y1: y + 4 });
     }
     ctx.restore();
     return boxes;
