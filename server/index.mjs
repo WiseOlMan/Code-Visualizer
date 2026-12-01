@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { extractGraph, extractGraphStream } from '../tools/extract-graph.mjs';
 import { prepareWorkspace } from '../tools/workspace.mjs';
@@ -20,7 +20,8 @@ import {
 } from '../tools/git-changes.mjs';
 import { parseGithubRemote, resolveCompareBase } from '../tools/pr-base.mjs';
 import { computeFocusView, decodeFocusQuery, normalizeFocusState } from '../client/src/focusView.js';
-import { buildFlowView } from '../tools/flow-model.mjs';
+import { buildFlowView, resolveMergeBase } from '../tools/flow-model.mjs';
+import { flowCachePath, readFlowCache, writeFlowCache } from '../tools/flow-cache.mjs';
 import {
   checkoutBranch,
   checkoutWorkspace,
@@ -720,6 +721,23 @@ app.post('/api/focus', async (req, res) => {
 
 const flowCache = new Map();
 
+function worktreeToken(cwd) {
+  const dirty = execFileSync('git', ['-C', cwd, 'status', '--porcelain', '-uall'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!String(dirty || '').trim()) return '';
+  const diff = execFileSync('git', ['-C', cwd, 'diff', 'HEAD'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    maxBuffer: 8 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  return crypto.createHash('sha1').update(String(dirty) + String(diff)).digest('hex').slice(0, 12);
+}
+
 app.get('/api/flow', async (req, res) => {
   const root = req.query.root ? String(req.query.root) : state.root;
   if (!root) return res.status(400).json({ error: 'Missing root' });
@@ -728,36 +746,36 @@ app.get('/api/flow', async (req, res) => {
     const { packages } = packagesForRoot(root);
     const primaryRoot = packages.find((pkg) => path.resolve(pkg.root) === path.resolve(root))?.root || packages[0]?.root || root;
     const baseRev = gitInfo.baseSha || (gitInfo.baseLabel ? resolveRev(primaryRoot, gitInfo.baseLabel) : null);
-    const merged = String(gitInfo.pr?.state || '').toUpperCase() === 'MERGED';
-    let mainRev = null;
-    if (merged) {
-      const mainName = resolveBaseBranch(primaryRoot);
-      mainRev = mainName ? resolveRev(primaryRoot, mainName) : null;
+    const mergeBase = resolveMergeBase(primaryRoot, baseRev);
+    let dirty = '';
+    try { dirty = worktreeToken(primaryRoot); } catch { dirty = ''; }
+    const key = [primaryRoot, gitInfo.headSha || '', mergeBase || '', dirty].join('|');
+    const memory = flowCache.get(key);
+    if (memory) return res.json({ ...memory, cached: true, modelCalls: 0 });
+    if (!dirty && gitInfo.headSha && mergeBase) {
+      const file = flowCachePath(DATA_DIR, gitInfo.headSha, mergeBase);
+      const disk = readFlowCache(file);
+      if (disk) {
+        const hit = { ...disk, cached: true, modelCalls: 0 };
+        flowCache.set(key, disk);
+        return res.json(hit);
+      }
     }
-    const changes = (gitInfo.files || [])
-      .filter((file) => CODE_EXT.has(path.extname(file.path || file.graphId || '')))
-      .map((file) => {
-        const prefix = file.prefix || '';
-        const pkg = packages.find((item) => (item.prefix || '') === prefix) || packages[0];
-        return { ...file, root: pkg?.root || primaryRoot };
-      });
-    const focusId = req.query.fn ? String(req.query.fn) : '';
-    const key = [root, gitInfo.headSha || '', baseRev || '', mainRev || '', focusId, changes.map((file) => `${file.graphId}:${file.status}`).join(',')].join('|');
-    const cached = flowCache.get(key);
-    if (cached) return res.json(cached);
     const payload = buildFlowView({
       root,
-      changes,
       baseRev,
+      mergeBase,
       baseLabel: gitInfo.baseLabel,
       headSha: gitInfo.headSha,
-      baseSha: gitInfo.baseSha,
-      merged,
-      mainRev,
-      focusId,
+      baseSha: mergeBase || gitInfo.baseSha,
     });
+    payload.cached = false;
+    payload.modelCalls = 0;
     flowCache.set(key, payload);
     if (flowCache.size > 12) flowCache.delete(flowCache.keys().next().value);
+    if (!dirty && gitInfo.headSha && mergeBase) {
+      try { writeFlowCache(flowCachePath(DATA_DIR, gitInfo.headSha, mergeBase), payload); } catch { /* cache is optional */ }
+    }
     res.json(payload);
   } catch (err) {
     console.error('[flow]', err);
