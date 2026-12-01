@@ -1646,12 +1646,20 @@ export class CodeGraphEngine extends React.Component {
       }
       if (!Number.isFinite(x0)) return null;
       const pad = this.state.focusOn ? 8 : FOLDER_PAD;
-      const top = this.state.focusOn ? 14 : FOLDER_PAD + 9;
+      const header = 22 / Math.max(k, 0.05);
+      let left = x0 - pad;
+      let right = x1 + pad;
+      const minW = 48 / Math.max(k, 0.05);
+      if (right - left < minW) {
+        const mid = (left + right) / 2;
+        left = mid - minW / 2;
+        right = mid + minW / 2;
+      }
       return {
         ...cell,
-        x0: x0 - pad,
-        y0: y0 - top,
-        x1: x1 + pad,
+        x0: left,
+        y0: y0 - pad - header,
+        x1: right,
         y1: y1 + pad,
         depth: 0,
       };
@@ -1906,42 +1914,67 @@ export class CodeGraphEngine extends React.Component {
     if (!ctx || !labels.length) return [];
     const boxes = [];
     const names = labels.map((L) => L.text || '');
-    const tailOf = (text) => {
-      const parts = String(text || '').split('/').filter(Boolean);
+    const partsOf = (text) => String(text || '').split('/').filter(Boolean);
+    const uniqueTail = (text) => {
+      const parts = partsOf(text);
       if (parts.length < 2) return text;
       for (let n = 1; n <= parts.length; n++) {
         const tail = parts.slice(-n).join('/');
-        const same = names.filter((other) => {
-          const bits = String(other || '').split('/').filter(Boolean);
-          return bits.slice(-n).join('/') === tail;
-        }).length;
+        const same = names.filter((other) => partsOf(other).slice(-n).join('/') === tail).length;
         if (same === 1) return tail;
       }
       return text;
     };
-    const ordered = [...labels].sort((a, b) => (b.w || 0) - (a.w || 0));
     ctx.save();
+    ctx.font = '400 17px Inter, ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    for (const L of ordered) {
-      const size = L.nested ? 15 : 17;
-      ctx.font = `400 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
-      const full = L.text || '';
-      if (!full) continue;
-      const room = L.w - 12;
-      const text = ctx.measureText(full).width <= room ? full : tailOf(full);
-      const lw = ctx.measureText(text).width;
-      let y = L.y + size + 2;
-      let box = { x0: L.x + 4, y0: y - size - 2, x1: L.x + 6 + lw + 6, y1: y + 4 };
-      const hit = (b) => boxes.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0);
-      if (hit(box)) {
-        y -= size + 4;
-        box = { x0: L.x + 4, y0: y - size - 2, x1: L.x + 6 + lw + 6, y1: y + 4 };
+    const fits = (text, maxW) => ctx.measureText(text).width <= maxW;
+    const endClip = (text, maxW) => {
+      if (fits(text, maxW)) return text;
+      let s = text;
+      while (s.length > 1 && !fits(`${s}…`, maxW)) s = s.slice(0, -1);
+      return s ? `${s}…` : '…';
+    };
+    const choose = (full, maxW, used) => {
+      const parts = partsOf(full);
+      const last = parts[parts.length - 1] || full;
+      const parent = parts.length > 1 ? parts[parts.length - 2] : '';
+      const lastShared = names.filter((other) => partsOf(other).slice(-1)[0] === last).length > 1;
+      const opts = [];
+      const push = (s) => { if (s && !opts.includes(s)) opts.push(s); };
+      push(full);
+      push(uniqueTail(full));
+      if (lastShared && parent) {
+        push(`${parent[0]}/${last}`);
+        push(endClip(`${parent[0]}/${last}`, maxW));
       }
-      ctx.globalAlpha = folderFade * (L.nested ? 0.8 : 0.95);
+      if (!lastShared) push(last);
+      push(endClip(last, maxW));
+      push(endClip(full, maxW));
+      return opts.find((opt) => fits(opt, maxW) && !used.has(opt))
+        || opts.find((opt) => fits(opt, maxW))
+        || '…';
+    };
+    const planned = labels.map((L) => ({
+      L,
+      maxW: Math.max(8, (L.w || 0) - 10),
+    })).filter((item) => item.L.text);
+    const used = new Set();
+    for (const item of [...planned].sort((a, b) => b.maxW - a.maxW)) {
+      item.chosen = choose(item.L.text, item.maxW, used);
+      used.add(item.chosen);
+    }
+    for (const item of planned) {
+      const L = item.L;
+      const text = item.chosen;
+      const x = L.x + 5;
+      const y = L.y + 18;
+      ctx.globalAlpha = folderFade * 0.95;
       ctx.fillStyle = L.color;
-      ctx.fillText(text, L.x + 6, y);
-      boxes.push(box);
+      ctx.fillText(text, x, y);
+      const lw = ctx.measureText(text).width;
+      boxes.push({ x0: x - 2, y0: y - 18, x1: Math.min(L.x + L.w - 2, x + lw + 4), y1: y + 3 });
     }
     ctx.restore();
     return boxes;
@@ -1958,28 +1991,30 @@ export class CodeGraphEngine extends React.Component {
     });
     const placed = [...(this._folderLabelBoxes || [])];
     const hits = (b) => placed.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0);
+    const focusMode = !!this.state.focusOn;
     const clusters = [];
-    const byCell = new Map();
-    for (const node of this.active || []) {
-      if (!node.cellKey) continue;
-      const list = byCell.get(node.cellKey) || [];
-      list.push(node);
-      byCell.set(node.cellKey, list);
-    }
-    for (const mates of byCell.values()) {
-      if (mates.length < 4) continue;
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const o of mates) {
-        const p = this.worldToScreen(o.x, o.y);
-        const rad = Math.max(8, (o.r || 6) * this.view.k + 14);
-        x0 = Math.min(x0, p.x - rad);
-        y0 = Math.min(y0, p.y - rad);
-        x1 = Math.max(x1, p.x + rad);
-        y1 = Math.max(y1, p.y + rad);
+    if (!focusMode) {
+      const byCell = new Map();
+      for (const node of this.active || []) {
+        if (!node.cellKey) continue;
+        const list = byCell.get(node.cellKey) || [];
+        list.push(node);
+        byCell.set(node.cellKey, list);
       }
-      if (Number.isFinite(x0)) clusters.push({ x0, y0, x1, y1 });
+      for (const mates of byCell.values()) {
+        if (mates.length < 4) continue;
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const o of mates) {
+          const p = this.worldToScreen(o.x, o.y);
+          const rad = Math.max(8, (o.r || 6) * this.view.k + 10);
+          x0 = Math.min(x0, p.x - rad);
+          y0 = Math.min(y0, p.y - rad);
+          x1 = Math.max(x1, p.x + rad);
+          y1 = Math.max(y1, p.y + rad);
+        }
+        if (Number.isFinite(x0)) clusters.push({ x0, y0, x1, y1 });
+      }
     }
-    const overlapsCluster = (b) => clusters.some((c) => b.x0 < c.x1 && b.x1 > c.x0 && b.y0 < c.y1 && b.y1 > c.y0);
     const drawOne = (item) => {
       const n = item.n;
       const sc = this.worldToScreen(n.x, n.y);
@@ -1998,41 +2033,30 @@ export class CodeGraphEngine extends React.Component {
       const countW = bits.reduce((sum, bit) => sum + ctx.measureText(bit.text).width, 0);
       const width = Math.max(nameW, countW);
       const pad = 4;
-      const own = item.changed ? clusters.find((c) => sc.x >= c.x0 && sc.x <= c.x1 && sc.y >= c.y0 && sc.y <= c.y1) : null;
-      const slots = [
-        item.changed ? sc.y - half - 22 : sc.y + half + 18,
-        item.changed ? sc.y + half + 18 : sc.y - half - 22,
-      ];
-      if (own) slots.push(own.y0 - 28, own.y1 + 22);
+      const above = sc.y - half - 22;
+      const under = sc.y + half + 18;
+      const home = item.changed ? above : under;
+      const other = item.changed ? under : above;
+      const own = !focusMode && item.changed
+        ? clusters.find((c) => sc.x >= c.x0 && sc.x <= c.x1 && sc.y >= c.y0 && sc.y <= c.y1)
+        : null;
+      const slots = focusMode
+        ? [home, home - 4, home + 4, home - 8, other]
+        : [home, home - 4, home + 4, other];
+      if (own) slots.push(own.y1 + 16, own.y0 - 48);
       let chosen = null;
-      const consider = (nameY) => {
-        const countY = bits.length ? (nameY < sc.y ? nameY + 14 : nameY + 15) : nameY;
-        const y0 = Math.min(nameY - 16, countY - 14) - 4;
-        const y1 = Math.max(nameY + 6, countY + 8) + 4;
-        const box = { x0: sc.x - width / 2 - pad, x1: sc.x + width / 2 + pad, y0, y1 };
-        const nearNode = (this.active || []).some((node) => {
-          if (node === n) return false;
-          const p = this.worldToScreen(node.x, node.y);
-          const dx = Math.max(box.x0 - p.x, 0, p.x - box.x1);
-          const dy = Math.max(box.y0 - p.y, 0, p.y - box.y1);
-          return dx * dx + dy * dy < 14 * 14;
-        });
-        if (hits(box) || overlapsCluster(box) || nearNode) return false;
-        chosen = { nameY, box };
-        return true;
-      };
+      let fallback = null;
+      const overlapsOwn = (box) => own && box.x0 < own.x1 && box.x1 > own.x0 && box.y0 < own.y1 && box.y1 > own.y0;
       for (const nameY of slots) {
-        if (consider(nameY)) break;
+        const y0 = nameY - 14;
+        const y1 = nameY + (bits.length ? 20 : 4);
+        const box = { x0: sc.x - width / 2 - pad, x1: sc.x + width / 2 + pad, y0, y1 };
+        if (!fallback) fallback = { nameY, box };
+        if (hits(box) || overlapsOwn(box)) continue;
+        chosen = { nameY, box };
+        break;
       }
-      if (!chosen && own) {
-        for (let step = 1; step <= 6 && !chosen; step++) {
-          consider(own.y0 - 28 - step * 16);
-          if (chosen) break;
-          consider(own.y1 + 22 + step * 16);
-        }
-      }
-      // Never paint overlapping names, including changed files. Hover still wins
-      // because it is placed first and claims the space.
+      if (!chosen && focusMode) chosen = fallback;
       if (!chosen) return;
       const { nameY, box } = chosen;
       placed.push(box);
