@@ -342,6 +342,7 @@ export async function captureGraph(opts) {
     } catch { /* /json/new already navigated */ }
 
     const deadline = Date.now() + timeoutMs;
+    const forceAt = opts.forceAfterMs > 0 ? Date.now() + opts.forceAfterMs : 0;
     let last = null;
     while (Date.now() < deadline) {
       const evaluated = await page.call('Runtime.evaluate', {
@@ -349,7 +350,7 @@ export async function captureGraph(opts) {
         returnByValue: true,
       });
       last = evaluated?.result?.value || null;
-      if (last?.ready) {
+      if (last?.ready || (forceAt && Date.now() >= forceAt)) {
         if (opts.prepare) {
           await page.call('Runtime.evaluate', {
             expression: opts.prepare,

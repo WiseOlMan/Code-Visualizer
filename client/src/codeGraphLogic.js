@@ -80,12 +80,12 @@ function squarePort(n, fx, fy) {
   return { x: n.x + dx / scale, y: n.y + dy / scale };
 }
 function linkCurve(l) {
-  const end = squarePort(l.t, l.s.x, l.s.y);
-  const start = squarePort(l.s, l.t.x, l.t.y);
+  const end = l.t?.isEndpoint ? socketPort(l.t, l.s.x, l.s.y) : { x: l.t.x, y: l.t.y };
+  const start = l.s?.isEndpoint ? socketPort(l.s, l.t.x, l.t.y) : { x: l.s.x, y: l.s.y };
   const mx = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
   const dx = end.x - start.x, dy = end.y - start.y;
   const typed = hopKindOf(l);
-  const bow = typed ? 0.08 : 0.14;
+  const bow = typed ? 0.045 : (l.kind === 'call' ? 0.045 : 0.09);
   return { start, end, cx: mx - dy * bow, cy: my + dx * bow };
 }
 function bezierAt(start, c, end, t) {
@@ -325,10 +325,11 @@ function socketPort(n, fx, fy) {
 // Every node has a footprint: circles their radius, sockets their shell box.
 // Overlap is resolved as a hard positional correction after the force pass,
 // so nothing ever ends up sitting on top of anything else.
-const NODE_GAP = 28;
+const NODE_GAP = 4;
 function extents(n) {
-  const h = nodeSide(n) / 2;
-  return { hw: h, hh: h, round: false };
+  if (!n.isEndpoint) return { hw: n.r, hh: n.r, round: true };
+  const b = socketBox(n);
+  return { hw: b.w / 2, hh: b.h / 2, round: false };
 }
 function separateNodes(ns, iterations) {
   for (let it = 0; it < iterations; it++) {
@@ -875,7 +876,7 @@ export class CodeGraphEngine extends React.Component {
         x: W / 2 + Math.cos(a) * Math.min(W, H) * 0.3 + (Math.random() - 0.5) * 110,
         y: H / 2 + Math.sin(a) * Math.min(W, H) * 0.3 + (Math.random() - 0.5) * 110,
         vx: 0, vy: 0,
-        r: radiusFromLines(lines > 0 ? lines : Math.max(28, 18 + weight * 6)),
+        r: 3.5 + Math.sqrt(weight) * 3.2,
       };
     });
     // endpoints keep their folder colour as a tint but read as sockets;
@@ -1042,10 +1043,7 @@ export class CodeGraphEngine extends React.Component {
       n.gitDels = diff?.deletions || 0;
       n.gitSummary = diff?.summary || '';
       if (!n.lines && diff?.lines) n.lines = diff.lines;
-      if (n.gitStatus === 'A' && !n.lines && n.gitAdds) {
-        n.lines = n.gitAdds;
-        n.r = radiusFromLines(n.lines);
-      }
+      if (n.gitStatus === 'A' && !n.lines && n.gitAdds) n.lines = n.gitAdds;
     }
 
     // Deletions still show when the file remains in the last graph; if it's
@@ -1073,7 +1071,7 @@ export class CodeGraphEngine extends React.Component {
           lines: byDiff.get(graphId)?.deletions || 24,
           x: (anchor?.x ?? W / 2) + (Math.random() - 0.5) * 40,
           y: (anchor?.y ?? H / 2) + (Math.random() - 0.5) * 40,
-          vx: 0, vy: 0, r: radiusFromLines(byDiff.get(graphId)?.deletions || 24),
+          vx: 0, vy: 0, r: 5.5,
         };
         this.nodes.push(ghost);
         this.byId[graphId] = ghost;
@@ -1569,9 +1567,9 @@ export class CodeGraphEngine extends React.Component {
         const e = extents(n);
         area += (e.hw * 2 + NODE_GAP + 10) * (e.hh * 2 + NODE_GAP + 36);
       }
-      area *= 3.4;
-      const w = Math.max(180, Math.sqrt(area * 1.7));
-      return { w, h: Math.max(140, area / w) };
+      area *= 2.1;
+      const w = Math.max(84, Math.sqrt(area * 1.35));
+      return { w, h: Math.max(64, area / w) };
     };
 
     const shelf = (items, gapX, gapY, aspect) => {
@@ -1588,7 +1586,7 @@ export class CodeGraphEngine extends React.Component {
       return { w: maxX, h: y + rowH };
     };
 
-    const PAD = 18, HDR = 36;
+    const PAD = 14, HDR = 15;
     const measure = (node) => {
       if (!node.kids) {
         Object.assign(node, sizeOf(node.nodes));
@@ -1629,38 +1627,6 @@ export class CodeGraphEngine extends React.Component {
 
     this.cells = cells;
     this.frames = frames;
-    this.seedCellPositions(ns);
-  }
-
-  // Drop files onto a grid inside their folder cell immediately. The force sim
-  // only nudges a few pixels per frame, so a big repo otherwise stays piled at
-  // the origin while the camera zooms out to the empty folder grid.
-  seedCellPositions(ns) {
-    const buckets = new Map();
-    for (const n of ns || []) {
-      if (!n?.cellKey || !this.cells?.[n.cellKey]) continue;
-      let list = buckets.get(n.cellKey);
-      if (!list) buckets.set(n.cellKey, list = []);
-      list.push(n);
-    }
-    for (const [key, members] of buckets) {
-      const cell = this.cells[key];
-      const cols = Math.max(1, Math.ceil(Math.sqrt(members.length)));
-      const rows = Math.ceil(members.length / cols);
-      const padX = 28;
-      const padY = 52;
-      const innerW = Math.max(cols * 36, (cell.x1 - cell.x0) - padX * 2);
-      const innerH = Math.max(rows * 36, (cell.y1 - cell.y0) - padY * 2);
-      members.forEach((n, i) => {
-        if (n.fixed) return;
-        const c = i % cols;
-        const r = Math.floor(i / cols);
-        n.x = cell.x0 + padX + (c + 0.5) * (innerW / cols);
-        n.y = cell.y0 + padY + (r + 0.5) * (innerH / rows);
-        n.vx = 0;
-        n.vy = 0;
-      });
-    }
   }
 
   // keep every node inside its folder's cell
@@ -1687,26 +1653,46 @@ export class CodeGraphEngine extends React.Component {
     ctx.translate(vx, vy); ctx.scale(k, k);
 
     if (!this.cells) this.buildCells(this.active || this.nodes);
-    const rects = [...(this.frames || []), ...Object.values(this.cells || {})];
+    const shown = this.active || this.nodes || [];
+    const rects = Object.values(this.cells || {}).map((cell) => {
+      const members = shown.filter((n) => n.cellKey === cell.key);
+      if (!members.length) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const n of members) {
+        const e = extents(n);
+        x0 = Math.min(x0, n.x - e.hw);
+        x1 = Math.max(x1, n.x + e.hw);
+        y0 = Math.min(y0, n.y - e.hh);
+        y1 = Math.max(y1, n.y + e.hh);
+      }
+      if (!Number.isFinite(x0)) return null;
+      return {
+        ...cell,
+        x0: x0 - FOLDER_PAD,
+        y0: y0 - FOLDER_PAD - 9,
+        x1: x1 + FOLDER_PAD,
+        y1: y1 + FOLDER_PAD,
+        depth: 0,
+      };
+    }).filter(Boolean);
     this.rects = rects;
     const folderFade = (this.hover || (this.state.selId && this.byId[this.state.selId])) ? 0.45 : 1;
+    ctx.lineWidth = 1 / k;
     for (const r of rects) {
       const w = r.x1 - r.x0, h = r.y1 - r.y0;
-      const nested = (r.depth || 0) > 0;
-      const radius = nested ? 9 : 12;
-      ctx.beginPath();
-      ctx.roundRect(r.x0, r.y0, w, h, radius);
-      ctx.globalAlpha = folderFade * (nested ? 0.045 : 0.07);
+      const d = r.depth || 0;
+      const nested = d > 0;
+      ctx.globalAlpha = folderFade * (nested ? Math.max(0.04, 0.07 - d * 0.015) : 0.035);
       ctx.fillStyle = r.color;
-      ctx.fill();
-      ctx.beginPath();
-      ctx.roundRect(r.x0, r.y0, w, h, radius);
-      // Screen-space stroke so a zoomed-out graph keeps a clear border.
-      ctx.lineWidth = (nested ? 1.15 : 1.5) / k;
+      ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.fill();
+      ctx.globalAlpha = folderFade * (nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5);
       ctx.strokeStyle = r.color;
-      ctx.globalAlpha = folderFade * (nested ? 0.72 : 0.92);
-      ctx.stroke();
+      ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.stroke();
     }
+    this._frameLabels = rects.map((r) => ({
+      text: r.label || r.key, color: r.color, nested: (r.depth || 0) > 0,
+      x: vx + r.x0 * k, y: vy + r.y0 * k, w: (r.x1 - r.x0) * k,
+    }));
 
     const q = this.state.query.trim().toLowerCase();
     const sel = this.state.selId ? this.byId[this.state.selId] : null;
@@ -1854,55 +1840,44 @@ export class CodeGraphEngine extends React.Component {
       const match = !q || n.id.toLowerCase().includes(q);
       const on = !focus || near.has(n.id);
       const peek = revealGit && revealed.has(n.id);
-      let alpha = focusMode ? (n.focusOpacity ?? 1) : (on ? 1 : 0.2);
-      if (!match) alpha *= 0.35;
-      if (showGit && n.gitStatus === 'D') alpha = Math.max(alpha, 0.85);
-      const side = nodeSide(n);
-      const h = side / 2;
-      const rx = side * 0.22;
-      const x0 = n.x - h;
-      const y0 = n.y - h;
+      let alpha = focusMode
+        ? (n.focusOpacity ?? 1) * (match ? 1 : 0.25)
+        : (on ? 1 : 0.16) * (match ? 1 : 0.2);
+      if (!focusMode && showGit && !n.gitChanged && !peek) alpha *= 0.28;
+      if (!focusMode && showGit && n.gitStatus === 'D') alpha *= 0.85;
+      const folderFill = (!focusMode && showGit && !n.gitChanged && !peek) ? muteFolderColor(n.color) : n.color;
       const changed = showGit && (n.gitChanged || n.gitStatus);
-      const fr = changed ? fillFractions(n.gitAdds, n.gitDels, n.lines, n.gitStatus) : null;
-      const ringOn = n === this.hover || n === sel || n === labeled;
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.beginPath();
-      ctx.roundRect(x0, y0, side, side, rx);
-      ctx.clip();
-      if (fr) {
-        ctx.fillStyle = INK.bg;
-        ctx.fillRect(x0, y0, side, side);
-        const gH = side * (fr.g || 0);
-        const rH = fr.r ? Math.max(side * fr.r, n.gitDels ? 2.5 / k : 0) : 0;
-        ctx.globalAlpha = alpha * 0.85;
-        if (gH) {
-          ctx.fillStyle = GIT.add;
-          ctx.fillRect(x0, y0 + side - gH, side, gH);
-        }
-        if (rH) {
-          ctx.globalAlpha = alpha * 0.9;
-          ctx.fillStyle = GIT.del;
-          ctx.fillRect(x0, y0 + side - gH - rH, side, rH);
-        }
+      if (n.isEndpoint) {
+        const gitFill = showGit && n.gitStatus === 'A' ? GIT.add
+          : showGit && n.gitStatus === 'D' ? GIT.del
+          : (!focusMode && showGit && !n.gitChanged && !peek ? folderFill : null);
+        const emph = (n === sel || n === labeled) ? INK.text
+          : (showGit && n.gitStatus === 'M') ? GIT.edit
+          : (showGit && n.gitStatus === 'A') ? '#12c45a'
+          : (showGit && n.gitStatus === 'D') ? '#ff8a95'
+          : null;
+        drawSocket(ctx, n, k, alpha, emph, gitFill, showGit && n.gitStatus === 'D');
       } else {
-        const light = (focus && on) ? 0.16 : 0.07;
-        ctx.globalAlpha = alpha * light;
-        ctx.fillStyle = n.gcolor || '#8aa1ea';
-        ctx.fillRect(x0, y0, side, side);
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r, 0, 6.2832);
+        if (showGit && n.gitStatus === 'A') ctx.fillStyle = GIT.add;
+        else if (showGit && n.gitStatus === 'D') ctx.fillStyle = GIT.del;
+        else if (showGit && n.gitStatus === 'M') ctx.fillStyle = folderFill;
+        else ctx.fillStyle = folderFill;
+        ctx.fill();
+        if (n === this.hover || n === sel || n === labeled) {
+          ctx.lineWidth = 2.5 / k; ctx.strokeStyle = INK.text; ctx.globalAlpha = 0.95; ctx.stroke();
+        } else if (showGit && n.gitStatus === 'M') {
+          ctx.lineWidth = 2.4 / k; ctx.strokeStyle = GIT.edit; ctx.globalAlpha = focusMode ? alpha : 1; ctx.stroke();
+        } else if (showGit && n.gitStatus === 'A') {
+          ctx.lineWidth = 1.6 / k; ctx.strokeStyle = '#12c45a'; ctx.globalAlpha = focusMode ? alpha : 0.95; ctx.stroke();
+        } else if (showGit && n.gitStatus === 'D') {
+          ctx.lineWidth = 1.8 / k; ctx.strokeStyle = '#ff8a95'; ctx.globalAlpha = focusMode ? alpha : 0.95;
+          ctx.setLineDash([3 / k, 2.5 / k]); ctx.stroke(); ctx.setLineDash([]);
+        }
       }
-      ctx.restore();
-      ctx.globalAlpha = alpha;
-      ctx.beginPath();
-      ctx.roundRect(x0, y0, side, side, rx);
-      ctx.lineWidth = (ringOn ? 2.2 : 1.15) / k;
-      ctx.strokeStyle = ringOn ? '#e9e9ed' : (changed ? 'rgba(255,255,255,0.45)' : (n.gcolor || '#8aa1ea'));
-      ctx.globalAlpha = ringOn || changed ? Math.max(alpha, 0.9) : alpha * 0.55;
-      ctx.stroke();
-
       const hoverNode = n === this.hover || n === sel;
-      // Labels: changed files when they fit, everything else only while hovered
-      // or selected. Unchanged files never join the pile.
       const showLabel = hoverNode || (q && match) || changed || (focusMode && (n.focusRole === 'seed' || n.focusPinned));
       if (showLabel) {
         labelQueue.push({
@@ -1917,9 +1892,10 @@ export class CodeGraphEngine extends React.Component {
       for (const n of drawNodes) {
         if (!n.focusBadge) continue;
         const text = n.focusBadge === 'touched' ? 'touched' : 'untouched';
-        ctx.font = `11px ${mono}`;
+        const size = 11 / k;
+        ctx.font = `${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
         const w = ctx.measureText(text).width;
-        const x = n.x + nodeSide(n) / 2 + 8;
+        const x = n.x + (n.isEndpoint ? socketBox(n).w / 2 : n.r) + 8 / k;
         ctx.globalAlpha = 0.9;
         ctx.fillStyle = n.focusBadge === 'touched' ? '#e6c07b' : GIT.add;
         ctx.fillText(text, x, n.y);
@@ -1927,9 +1903,7 @@ export class CodeGraphEngine extends React.Component {
       ctx.textBaseline = 'alphabetic';
     }
     ctx.restore();
-    // Folder names stay in screen space (the pre-restyle sizing). World-space
-    // 10.5px type shrinks to a speck once a large repo is zoomed to fit.
-    this._folderLabelBoxes = this.paintFolderLabels(rects, folderFade);
+    this._folderLabelBoxes = this.paintFolderLabels(folderFade);
     this.drawScreenLabels(labelQueue, mono);
     this.positionTooltip();
     this.positionHopCard();
@@ -1945,61 +1919,22 @@ export class CodeGraphEngine extends React.Component {
     this.props.onLayoutFrame?.(epoch);
   }
 
-  paintFolderLabels(rects, folderFade) {
+  paintFolderLabels(folderFade) {
     const ctx = this.ctx;
-    if (!ctx) return [];
-    const { x: vx, y: vy, k } = this.view;
+    const labels = this._frameLabels || [];
+    if (!ctx || !labels.length) return [];
     const boxes = [];
-    const hits = (box) => boxes.some((p) => box.x0 < p.x1 && box.x1 > p.x0 && box.y0 < p.y1 && box.y1 > p.y0);
-    const fitText = (text, maxW) => {
-      if (ctx.measureText(text).width <= maxW) return text;
-      let out = '';
-      for (const ch of text) {
-        const next = `${out}${ch}…`;
-        if (ctx.measureText(next).width > maxW) break;
-        out += ch;
-      }
-      return out.length > 1 ? `${out}…` : '';
-    };
-    // Larger boxes keep their names when a nested corner would stack on them.
-    const ordered = [...(rects || [])].sort((a, b) => {
-      const area = (r) => Math.max(0, r.x1 - r.x0) * Math.max(0, r.y1 - r.y0);
-      return area(b) - area(a);
-    });
     ctx.save();
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    const size = 18;
-    const padX = 18;
-    const padTop = 16;
-    ctx.font = `400 ${size}px "JetBrains Mono", ui-monospace, monospace`;
-    for (const r of ordered) {
-      const nested = (r.depth || 0) > 0;
-      const screenW = (r.x1 - r.x0) * k;
-      const screenH = (r.y1 - r.y0) * k;
-      if (screenW < 56 || screenH < 28) continue;
-      const raw = r.label || r.key || '';
-      if (!raw) continue;
-      const maxW = screenW - padX * 2;
-      const short = raw.includes('/') ? raw.split('/').pop() : raw;
-      const text = ctx.measureText(raw).width <= maxW
-        ? raw
-        : (ctx.measureText(short).width <= maxW ? short : fitText(short, maxW));
-      if (!text) continue;
-      const lw = ctx.measureText(text).width;
-      const x = vx + r.x0 * k + padX;
-      const y = vy + r.y0 * k + padTop + size - 3;
-      const box = {
-        x0: x - 4,
-        y0: y - size - 2,
-        x1: x + lw + 8,
-        y1: y + 6,
-      };
-      if (hits(box)) continue;
-      ctx.globalAlpha = folderFade * (nested ? 0.84 : 0.96);
-      ctx.fillStyle = r.color || '#c5c8d8';
-      ctx.fillText(text, x, y);
-      boxes.push(box);
+    ctx.font = '10px Inter, ui-sans-serif, system-ui, sans-serif';
+    for (const L of labels) {
+      ctx.font = `${L.nested ? 9 : 10}px Inter, ui-sans-serif, system-ui, sans-serif`;
+      if (ctx.measureText(L.text).width > L.w + 8) continue;
+      ctx.globalAlpha = folderFade * (L.nested ? 0.72 : 0.95);
+      ctx.fillStyle = L.color;
+      ctx.fillText(L.text, L.x + 1, L.y - 4);
+      const lw = ctx.measureText(L.text).width;
+      boxes.push({ x0: L.x - 2, y0: L.y - 16, x1: L.x + lw + 6, y1: L.y + 4 });
     }
     ctx.restore();
     return boxes;
@@ -2019,10 +1954,10 @@ export class CodeGraphEngine extends React.Component {
     const drawOne = (item) => {
       const n = item.n;
       const sc = this.worldToScreen(n.x, n.y);
-      const half = nodeSide(n) * this.view.k / 2;
+      const half = (n.r || 6) * this.view.k;
       const name = item.name.length > 28 ? `${item.name.slice(0, 26)}…` : item.name;
       if (!name) return;
-      ctx.font = `700 12px ${mono}`;
+      ctx.font = `600 11px ${mono}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
       ctx.lineJoin = 'round';
@@ -2030,7 +1965,7 @@ export class CodeGraphEngine extends React.Component {
       const bits = [];
       if (item.changed && n.gitAdds) bits.push({ text: `+${n.gitAdds}`, color: GIT.add });
       if (item.changed && n.gitDels) bits.push({ text: `${bits.length ? ' ' : ''}−${n.gitDels}`, color: GIT.del });
-      ctx.font = `700 12px ${mono}`;
+      ctx.font = `11px ${mono}`;
       const countW = bits.reduce((sum, bit) => sum + ctx.measureText(bit.text).width, 0);
       const width = Math.max(nameW, countW);
       const pad = 4;
@@ -2051,17 +1986,17 @@ export class CodeGraphEngine extends React.Component {
       if (!chosen) return;
       const { nameY, box } = chosen;
       placed.push(box);
-      ctx.font = `700 12px ${mono}`;
+      ctx.font = `600 11px ${mono}`;
       ctx.textAlign = 'center';
       ctx.globalAlpha = item.on || item.changed || item.hoverNode ? 1 : 0.35;
       ctx.lineWidth = 3;
       ctx.strokeStyle = INK.bg;
       ctx.strokeText(name, sc.x, nameY);
-      ctx.fillStyle = item.changed ? '#ffffff' : '#d5d8e6';
+      ctx.fillStyle = item.changed ? '#e9e9ed' : '#b3b6c8';
       ctx.fillText(name, sc.x, nameY);
       if (!bits.length) return;
       const countY = nameY < sc.y ? sc.y - half - 4 : nameY + 13;
-      ctx.font = `700 12px ${mono}`;
+      ctx.font = `11px ${mono}`;
       let cursor = sc.x - countW / 2;
       ctx.textAlign = 'left';
       const joined = bits.map((bit) => bit.text).join('');
