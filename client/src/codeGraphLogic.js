@@ -1657,10 +1657,6 @@ export class CodeGraphEngine extends React.Component {
     this.rects = rects;
     const folderFade = (this.hover || (this.state.selId && this.byId[this.state.selId])) ? 0.45 : 1;
     ctx.lineWidth = 0.8;
-    ctx.font = '10.5px "JetBrains Mono", ui-monospace, monospace';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    this._folderLabelBoxes = [];
     for (const r of rects) {
       const w = r.x1 - r.x0, h = r.y1 - r.y0;
       const nested = (r.depth || 0) > 0;
@@ -1672,22 +1668,6 @@ export class CodeGraphEngine extends React.Component {
       ctx.strokeStyle = r.color;
       ctx.globalAlpha = folderFade * (nested ? 0.28 : 0.5);
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 9 : 12); ctx.stroke();
-      const label = r.label || r.key || '';
-      ctx.globalAlpha = folderFade;
-      ctx.font = `${nested ? 9.5 : 10.5}px "JetBrains Mono", ui-monospace, monospace`;
-      const lw = ctx.measureText(label).width;
-      if (lw < w - 16) {
-        ctx.fillStyle = nested ? '#686c83' : '#9397ab';
-        ctx.fillText(label, r.x0 + 10, r.y0 + 15);
-        const sx = vx + (r.x0 + 10) * k;
-        const sy = vy + (r.y0 + 15) * k;
-        this._folderLabelBoxes.push({
-          x0: sx - 3,
-          y0: sy - (nested ? 11 : 12) * k,
-          x1: sx + lw * k + 6,
-          y1: sy + 3 * k,
-        });
-      }
     }
 
     const q = this.state.query.trim().toLowerCase();
@@ -1909,6 +1889,9 @@ export class CodeGraphEngine extends React.Component {
       ctx.textBaseline = 'alphabetic';
     }
     ctx.restore();
+    // Folder names stay in screen space (the pre-restyle sizing). World-space
+    // 10.5px type shrinks to a speck once a large repo is zoomed to fit.
+    this._folderLabelBoxes = this.paintFolderLabels(rects, folderFade);
     this.drawScreenLabels(labelQueue, mono);
     this.positionTooltip();
     this.positionHopCard();
@@ -1922,6 +1905,49 @@ export class CodeGraphEngine extends React.Component {
     if (this._reportedEpoch === epoch) return;
     this._reportedEpoch = epoch;
     this.props.onLayoutFrame?.(epoch);
+  }
+
+  paintFolderLabels(rects, folderFade) {
+    const ctx = this.ctx;
+    if (!ctx) return [];
+    const { x: vx, y: vy, k } = this.view;
+    const boxes = [];
+    const hits = (box) => boxes.some((p) => box.x0 < p.x1 && box.x1 > p.x0 && box.y0 < p.y1 && box.y1 > p.y0);
+    // Deeper names are the specific folder. A parent frame often shares that
+    // corner once the graph is zoomed out, so the outer name yields.
+    const ordered = [...(rects || [])].sort((a, b) => (b.depth || 0) - (a.depth || 0));
+    ctx.save();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    for (const r of ordered) {
+      const nested = (r.depth || 0) > 0;
+      const screenW = (r.x1 - r.x0) * k;
+      const screenH = (r.y1 - r.y0) * k;
+      // 13px floor keeps the name readable when zoomed out; zooming in can
+      // grow it to 16px, which is the size the resting graph used to show.
+      const size = Math.max(nested ? 12 : 13, Math.min(nested ? 15 : 16, (nested ? 12 : 13) * k));
+      if (screenW < 36 || screenH < size + 6) continue;
+      const text = r.label || r.key || '';
+      if (!text) continue;
+      ctx.font = `${size}px "JetBrains Mono", ui-monospace, monospace`;
+      const lw = ctx.measureText(text).width;
+      if (lw > screenW - 18) continue;
+      const x = vx + r.x0 * k + 10;
+      const y = vy + r.y0 * k + size + 5;
+      const box = {
+        x0: x - 2,
+        y0: y - size - 2,
+        x1: x + lw + 6,
+        y1: y + 4,
+      };
+      if (hits(box)) continue;
+      ctx.globalAlpha = folderFade * (nested ? 0.62 : 0.88);
+      ctx.fillStyle = r.color || '#9397ab';
+      ctx.fillText(text, x, y);
+      boxes.push(box);
+    }
+    ctx.restore();
+    return boxes;
   }
 
   drawScreenLabels(queue, mono) {
