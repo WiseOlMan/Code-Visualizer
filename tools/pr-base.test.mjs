@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { collectGitChanges, resolveRev } from './git-changes.mjs';
-import { chooseCompareBase, parseGithubRemote, parsePrSpec, resolveCompareBase } from './pr-base.mjs';
+import { collectGitChanges, commitExists, resolveRev } from './git-changes.mjs';
+import { chooseCompareBase, ensureBaseCommit, parseGithubRemote, parsePrSpec, resolveCompareBase } from './pr-base.mjs';
 
 function git(cwd, args) {
   execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' });
@@ -99,10 +99,11 @@ test('chooseCompareBase prefers the PR base, then the default branch', () => {
     defaultBranch: 'main',
     hasRev,
   });
-  assert.equal(missing.source, 'default');
-  assert.equal(missing.baseLabel, 'main');
+  assert.equal(missing.source, 'head');
+  assert.equal(missing.base, null);
+  assert.equal(missing.baseLabel, 'feat/missing');
   assert.match(missing.note, /isn’t in this clone/);
-  assert.match(missing.note, /Comparing to main/);
+  assert.doesNotMatch(missing.note, /Comparing to main/);
 
   const none = chooseCompareBase({
     remote,
@@ -143,6 +144,17 @@ test('chooseCompareBase prefers the PR base, then the default branch', () => {
   assert.equal(explicit.source, 'explicit');
   assert.equal(explicit.baseLabel, 'feat/auth-layer');
   assert.equal(explicit.note, null);
+
+  const asked = chooseCompareBase({
+    prSpec: { number: 1116 },
+    remote,
+    lookupNote: 'GitHub auth isn’t available, so the PR base couldn’t be resolved.',
+    defaultBranch: 'main',
+    hasRev,
+  });
+  assert.equal(asked.base, null);
+  assert.equal(asked.source, 'pr');
+  assert.match(asked.baseWarning, /Not comparing against local main/);
 });
 
 test('the default branch does not warn about a missing pull request', async () => {
@@ -193,6 +205,125 @@ test('a stacked branch diffs against the PR base, not main', () => {
 
     const againstMain = collectGitChanges([{ root: dir, name: 'app', prefix: '' }], { base: 'main' });
     assert.deepEqual(againstMain[0].files.map((f) => f.path).sort(), ['b.js', 'c.js']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function rev(cwd) {
+  return execFileSync('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+}
+
+test('stale local main is not the pull request diff', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-base-stale-'));
+  try {
+    git(dir, ['init', '-b', 'main']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    git(dir, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(dir, 'keep.js'), 'export const keep = 1;\n');
+    git(dir, ['add', 'keep.js']);
+    git(dir, ['commit', '-m', 'stale']);
+    const stale = rev(dir);
+
+    fs.mkdirSync(path.join(dir, 'landed'));
+    for (let i = 0; i < 12; i++) {
+      fs.writeFileSync(path.join(dir, 'landed', `f${i}.js`), `export const n = ${i};\n`);
+    }
+    git(dir, ['add', 'landed']);
+    git(dir, ['commit', '-m', 'branch point']);
+    const branchPoint = rev(dir);
+
+    git(dir, ['checkout', '-b', 'feature']);
+    fs.writeFileSync(path.join(dir, 'keep.js'), 'export const keep = 2;\nexport const extra = true;\n');
+    fs.mkdirSync(path.join(dir, 'pr'));
+    fs.writeFileSync(path.join(dir, 'pr', 'a.js'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(dir, 'pr', 'b.js'), 'export const b = 1;\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-m', 'pr']);
+
+    git(dir, ['checkout', 'main']);
+    fs.mkdirSync(path.join(dir, 'after'));
+    for (let i = 0; i < 8; i++) {
+      fs.writeFileSync(path.join(dir, 'after', `g${i}.js`), `export const g = ${i};\n`);
+    }
+    git(dir, ['add', 'after']);
+    git(dir, ['commit', '-m', 'main moved']);
+    const advanced = rev(dir);
+    git(dir, ['checkout', 'feature']);
+    git(dir, ['branch', '-f', 'main', stale]);
+
+    const pkgs = [{ root: dir, name: 'app', prefix: '' }];
+    const before = collectGitChanges(pkgs, { base: 'main' });
+    const after = collectGitChanges(pkgs, { base: 'main', baseSha: advanced });
+    assert.equal(before[0].baseSha, stale);
+    assert.ok(before[0].files.length > after[0].files.length);
+    assert.equal(after[0].baseSha, branchPoint);
+    assert.deepEqual(after[0].files.map((f) => f.path).sort(), ['keep.js', 'pr/a.js', 'pr/b.js']);
+    assert.ok(before[0].files.some((f) => f.path.startsWith('landed/')));
+    assert.ok(after[0].files.every((f) => !f.path.startsWith('after/') && !f.path.startsWith('landed/')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureBaseCommit uses a base sha already in the clone', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-base-have-'));
+  try {
+    git(dir, ['init', '-b', 'main']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    git(dir, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(dir, 'a.js'), 'export const a = 1;\n');
+    git(dir, ['add', 'a.js']);
+    git(dir, ['commit', '-m', 'a']);
+    const sha = rev(dir);
+    const found = await ensureBaseCommit(dir, { ref: 'main', sha });
+    assert.equal(found.ok, true);
+    assert.equal(found.sha, sha);
+    assert.equal(commitExists(dir, sha), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ensureBaseCommit fetches a base commit the clone does not have', async () => {
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-base-origin-'));
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-base-local-'));
+  try {
+    git(origin, ['init', '-b', 'main']);
+    git(origin, ['config', 'user.email', 'test@example.com']);
+    git(origin, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(origin, 'remote.js'), 'export const remote = 1;\n');
+    git(origin, ['add', 'remote.js']);
+    git(origin, ['commit', '-m', 'remote']);
+    const sha = rev(origin);
+
+    git(local, ['init', '-b', 'main']);
+    git(local, ['config', 'user.email', 'test@example.com']);
+    git(local, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(local, 'local.js'), 'export const local = 1;\n');
+    git(local, ['add', 'local.js']);
+    git(local, ['commit', '-m', 'local']);
+    git(local, ['remote', 'add', 'origin', origin]);
+    assert.equal(commitExists(local, sha), false);
+
+    const found = await ensureBaseCommit(local, { ref: 'main', sha });
+    assert.equal(found.ok, true);
+    assert.equal(found.sha, sha);
+    assert.equal(commitExists(local, sha), true);
+  } finally {
+    fs.rmSync(origin, { recursive: true, force: true });
+    fs.rmSync(local, { recursive: true, force: true });
+  }
+});
+
+test('ensureBaseCommit refuses a missing base instead of using local main', async () => {
+  const dir = initRepo();
+  try {
+    const missing = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const found = await ensureBaseCommit(dir, { ref: 'no-such-base', sha: missing });
+    assert.equal(found.ok, false);
+    assert.equal(found.sha, null);
+    assert.equal(commitExists(dir, missing), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

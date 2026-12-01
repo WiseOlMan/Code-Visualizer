@@ -179,6 +179,9 @@ export function ExplorerChrome({
       </header>
 
       {status && <div className="ex-status">{status}</div>}
+      {git?.baseWarning && (
+        <div role="status" className="ex-base-warn">{git.baseWarning}</div>
+      )}
 
       {filtersOn && (
         <div className="ex-pop" role="dialog" aria-label="Filters">

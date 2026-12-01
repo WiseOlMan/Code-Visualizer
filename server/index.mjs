@@ -209,7 +209,14 @@ async function buildGitChangesResponse(root, hints = {}) {
   const pkgChanges = [];
   for (const pkg of packages) {
     const spec = await specFor(pkg.root);
-    const part = collectGitChanges([pkg], { base: spec?.baseLabel || spec?.base || undefined });
+    const blocked = !!spec?.baseWarning;
+    const part = collectGitChanges([pkg], {
+      base: blocked ? undefined : (spec?.baseLabel || spec?.base || undefined),
+      // Fresh base tip (GitHub base SHA or the fetched ref). The diff itself
+      // starts at merge-base(tip, HEAD), which collectGitChanges reports back.
+      baseSha: blocked ? undefined : (spec?.baseSha || undefined),
+      noDefault: blocked,
+    });
     pkgChanges.push(...part);
   }
   // Nested package roots live inside this one git repo, so `git -C` can repeat
@@ -244,14 +251,17 @@ async function buildGitChangesResponse(root, hints = {}) {
   const stale = freshness.stale || missingFromGraph.length > 0 || sourcesNewer.length > 0;
   const primaryChange = pkgChanges.find((p) => path.resolve(p.root) === path.resolve(primaryRoot)) || pkgChanges[0] || {};
   const headSha = primaryChange.head || null;
-  const baseSha = primaryChange.baseSha || null;
+  // Merge-base, not the base-branch tip. Graph counts and Flow blobs both use it.
+  const baseSha = primary?.baseWarning ? null : (primaryChange.baseSha || null);
+  const baseWarning = primary?.baseWarning || primaryChange.baseError || null;
   return {
     ok: true,
     root,
     base: primary?.baseLabel || primary?.base || null,
     baseLabel: primary?.baseLabel || primary?.base || null,
     baseSource: primary?.source || 'default',
-    baseNote: primary?.note || null,
+    baseNote: baseWarning || primary?.note || null,
+    baseWarning,
     pr: primary?.pr || null,
     remote: parseGithubRemote(gitRemoteUrl(primaryRoot) || '') || null,
     headSha,
@@ -727,7 +737,9 @@ app.get('/api/flow', async (req, res) => {
     const gitInfo = await buildGitChangesResponse(root, compareHintsFromQuery(req.query));
     const { packages } = packagesForRoot(root);
     const primaryRoot = packages.find((pkg) => path.resolve(pkg.root) === path.resolve(root))?.root || packages[0]?.root || root;
-    const baseRev = gitInfo.baseSha || (gitInfo.baseLabel ? resolveRev(primaryRoot, gitInfo.baseLabel) : null);
+    // Same commit Graph counted: the merge-base. Never re-resolve the branch
+    // name, which may still point at a stale local main.
+    const baseRev = gitInfo.baseWarning ? null : (gitInfo.baseSha || null);
     const merged = String(gitInfo.pr?.state || '').toUpperCase() === 'MERGED';
     let mainRev = null;
     if (merged) {
@@ -882,14 +894,26 @@ app.get('/api/source/diff', async (req, res) => {
     }
     const requested = req.query.base ? String(req.query.base).trim() : '';
     let base = null;
+    let baseSha = null;
     if (requested && resolveRev(hit.pkgRoot, requested)) {
       base = requested.replace(/^origin\//, '');
     } else if (!requested) {
       const spec = await resolveCompareBase(hit.pkgRoot, compareHintsFromQuery(req.query));
+      if (spec?.baseWarning) {
+        return res.json({
+          ok: true,
+          path: rel,
+          base: null,
+          status: null,
+          lines: [],
+          warning: spec.baseWarning,
+        });
+      }
       base = spec?.baseLabel || spec?.base || null;
+      baseSha = spec?.baseSha || null;
     }
-    if (!base) base = resolveBaseBranch(hit.pkgRoot);
-    const diff = fileDiff(hit.pkgRoot, hit.repoRel, { base });
+    if (!base && !baseSha) base = resolveBaseBranch(hit.pkgRoot);
+    const diff = fileDiff(hit.pkgRoot, hit.repoRel, { base, baseSha });
     if (!diff) {
       return res.json({ ok: true, path: rel, base, status: null, lines: [] });
     }

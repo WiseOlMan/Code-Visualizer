@@ -134,6 +134,7 @@ function gitInfoSig(info) {
     baseSha: info.baseShort || null,
     baseSource: info.baseSource || null,
     baseNote: info.baseNote || null,
+    baseWarning: info.baseWarning || null,
     pr: info.pr?.number || null,
   });
 }
