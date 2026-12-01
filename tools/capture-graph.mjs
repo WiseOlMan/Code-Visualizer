@@ -306,6 +306,8 @@ export async function captureGraph(opts) {
     };
   }
 
+  const width = opts.width > 0 ? opts.width : 1440;
+  const height = opts.height > 0 ? opts.height : 900;
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'code-explorer-shot-'));
   const chromeProc = spawn(chrome, [
     '--headless=new',
@@ -315,7 +317,7 @@ export async function captureGraph(opts) {
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
     `--user-data-dir=${userDataDir}`,
-    '--window-size=1440,900',
+    `--window-size=${width},${height}`,
     'about:blank',
   ], { stdio: 'ignore', detached: true });
 
@@ -327,6 +329,14 @@ export async function captureGraph(opts) {
     page = await connectWebSocket(target.webSocketDebuggerUrl);
     await page.call('Page.enable');
     await page.call('Runtime.enable');
+    try {
+      await page.call('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+    } catch { /* older headless builds ignore this */ }
     try {
       await page.call('Page.navigate', { url });
     } catch { /* /json/new already navigated */ }
@@ -340,6 +350,13 @@ export async function captureGraph(opts) {
       });
       last = evaluated?.result?.value || null;
       if (last?.ready) {
+        if (opts.prepare) {
+          await page.call('Runtime.evaluate', {
+            expression: opts.prepare,
+            awaitPromise: true,
+          });
+          await sleep(opts.prepareWait > 0 ? opts.prepareWait : 400);
+        }
         const shot = await page.call('Page.captureScreenshot', { format: 'png' });
         const buf = Buffer.from(shot.data || '', 'base64');
         if (!buf.length) {

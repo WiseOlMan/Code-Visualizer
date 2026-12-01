@@ -407,10 +407,10 @@ export class CodeGraphEngine extends React.Component {
     this.nodes = []; this.links = []; this.byId = {};
     this.hover = null; this.hoverHop = null; this.drag = null; this.pan = null;
     this.alpha = 1;
-    if (p.initialOnlyGit) this.state = { ...this.state, onlyGit: true };
     if (p.active !== false && typeof window !== 'undefined') {
       const fromUrl = decodeFocusQuery(window.location.search);
       if (fromUrl.on) {
+        this._viewModePinned = true;
         this.state = {
           ...this.state,
           focusOn: true,
@@ -537,6 +537,9 @@ export class CodeGraphEngine extends React.Component {
     if (prev.sidebarOpen !== this.props.sidebarOpen) {
       this._legendDrawn = false;
       requestAnimationFrame(() => { this.resize(); this.kick(0.02); });
+    }
+    if (!prev.initialOnlyGit && this.props.initialOnlyGit && !this._viewModePinned && this.state.gitFileCount > 0 && !this.state.focusOn) {
+      this.enterDefaultFocus();
     }
     if (prev.reloadToken !== this.props.reloadToken) {
       this._legendDrawn = false;
@@ -1093,16 +1096,26 @@ export class CodeGraphEngine extends React.Component {
     if (!gitFileCount) {
       patch.highlightGit = false;
       patch.onlyGit = false;
+      if (!this._viewModePinned) patch.focusOn = false;
       this._gitHighlightPinned = null;
+    } else if (this._viewModePinned) {
+      patch.highlightGit = this._gitHighlightPinned == null ? true : this._gitHighlightPinned;
+    } else if (this.props.initialOnlyGit) {
+      // Default open is Focus: changed files plus one hop. All files is a toggle.
+      patch.highlightGit = true;
+      patch.onlyGit = false;
+      patch.focusOn = true;
+      patch.focusSeedMode = 'changed';
+      if (!this.state.focusHopsTouched) patch.focusHops = 1;
     } else if (this._gitHighlightPinned == null) {
       patch.highlightGit = true;
-      if (this.props.initialOnlyGit) patch.onlyGit = true;
     } else {
       patch.highlightGit = this._gitHighlightPinned;
     }
     this.settleOverlay(epoch, patch, () => {
       this.applyFilter();
       this._focusedGitOnce = true;
+      if (patch.focusOn) this.writeFocusUrl();
       // Fit after the next simulation step, which seeds files into folder cells.
       // Fitting here would frame the pre-layout cluster and leave the camera zoomed out.
       this.queueFit({ all: true });
@@ -1489,7 +1502,28 @@ export class CodeGraphEngine extends React.Component {
   // 2–3 = keep splitting large cells by the next path segment.
   buildCells(ns) {
     const groups = {};
-    for (const n of ns) (groups[n.gkey] = groups[n.gkey] || []).push(n);
+    const focus = !!this.state.focusOn;
+    const dirKey = (n) => {
+      const parts = String(n.id || '').split('/');
+      parts.pop();
+      return parts.join('/') || '(root)';
+    };
+    for (const n of ns) {
+      // Files that missed the repo-wide top folders would all say "(other)".
+      // In Focus, name them by their own directory instead.
+      const key = (focus && n.gkey === '(other)') ? dirKey(n) : n.gkey;
+      const list = groups[key] || [];
+      list.push(n);
+      groups[key] = list;
+    }
+    if (focus) {
+      Object.keys(groups)
+        .filter((key) => groups[key].every((n) => n.gkey === '(other)'))
+        .sort()
+        .forEach((key, i) => {
+          groups[key].color = GROUP_COLORS[i % GROUP_COLORS.length];
+        });
+    }
 
     const depthLimit = Math.max(0, Math.min(3, this.state.folderDepth ?? 1));
     const MISC = '\u0000misc';
@@ -1500,7 +1534,7 @@ export class CodeGraphEngine extends React.Component {
     };
 
     const partition = (prefix, members, depthLeft, isRoot) => {
-      const color = members[0].gcolor;
+      const color = members.color || members[0].gcolor;
       const label = isRoot ? prefix : shortLabel(prefix);
       const leaf = () => ({ key: prefix, label, nodes: members, color });
       if (depthLeft <= 0 || members.length < 8) return leaf();
@@ -1554,7 +1588,7 @@ export class CodeGraphEngine extends React.Component {
       return { w: maxX, h: y + rowH };
     };
 
-    const PAD = 14, HDR = 15;
+    const PAD = 18, HDR = 36;
     const measure = (node) => {
       if (!node.kids) {
         Object.assign(node, sizeOf(node.nodes));
@@ -1614,7 +1648,7 @@ export class CodeGraphEngine extends React.Component {
       const cols = Math.max(1, Math.ceil(Math.sqrt(members.length)));
       const rows = Math.ceil(members.length / cols);
       const padX = 28;
-      const padY = 36;
+      const padY = 52;
       const innerW = Math.max(cols * 36, (cell.x1 - cell.x0) - padX * 2);
       const innerH = Math.max(rows * 36, (cell.y1 - cell.y0) - padY * 2);
       members.forEach((n, i) => {
@@ -1656,18 +1690,22 @@ export class CodeGraphEngine extends React.Component {
     const rects = [...(this.frames || []), ...Object.values(this.cells || {})];
     this.rects = rects;
     const folderFade = (this.hover || (this.state.selId && this.byId[this.state.selId])) ? 0.45 : 1;
-    ctx.lineWidth = 0.8;
     for (const r of rects) {
       const w = r.x1 - r.x0, h = r.y1 - r.y0;
       const nested = (r.depth || 0) > 0;
-      ctx.globalAlpha = folderFade;
-      if (!nested) {
-        ctx.fillStyle = 'rgba(255,255,255,0.014)';
-        ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, 12); ctx.fill();
-      }
+      const radius = nested ? 9 : 12;
+      ctx.beginPath();
+      ctx.roundRect(r.x0, r.y0, w, h, radius);
+      ctx.globalAlpha = folderFade * (nested ? 0.045 : 0.07);
+      ctx.fillStyle = r.color;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.roundRect(r.x0, r.y0, w, h, radius);
+      // Screen-space stroke so a zoomed-out graph keeps a clear border.
+      ctx.lineWidth = (nested ? 1.15 : 1.5) / k;
       ctx.strokeStyle = r.color;
-      ctx.globalAlpha = folderFade * (nested ? 0.28 : 0.5);
-      ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 9 : 12); ctx.stroke();
+      ctx.globalAlpha = folderFade * (nested ? 0.72 : 0.92);
+      ctx.stroke();
     }
 
     const q = this.state.query.trim().toLowerCase();
@@ -1913,36 +1951,53 @@ export class CodeGraphEngine extends React.Component {
     const { x: vx, y: vy, k } = this.view;
     const boxes = [];
     const hits = (box) => boxes.some((p) => box.x0 < p.x1 && box.x1 > p.x0 && box.y0 < p.y1 && box.y1 > p.y0);
-    // Deeper names are the specific folder. A parent frame often shares that
-    // corner once the graph is zoomed out, so the outer name yields.
-    const ordered = [...(rects || [])].sort((a, b) => (b.depth || 0) - (a.depth || 0));
+    const fitText = (text, maxW) => {
+      if (ctx.measureText(text).width <= maxW) return text;
+      let out = '';
+      for (const ch of text) {
+        const next = `${out}${ch}…`;
+        if (ctx.measureText(next).width > maxW) break;
+        out += ch;
+      }
+      return out.length > 1 ? `${out}…` : '';
+    };
+    // Larger boxes keep their names when a nested corner would stack on them.
+    const ordered = [...(rects || [])].sort((a, b) => {
+      const area = (r) => Math.max(0, r.x1 - r.x0) * Math.max(0, r.y1 - r.y0);
+      return area(b) - area(a);
+    });
     ctx.save();
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
+    const size = 18;
+    const padX = 18;
+    const padTop = 16;
+    ctx.font = `400 ${size}px "JetBrains Mono", ui-monospace, monospace`;
     for (const r of ordered) {
       const nested = (r.depth || 0) > 0;
       const screenW = (r.x1 - r.x0) * k;
       const screenH = (r.y1 - r.y0) * k;
-      // 13px floor keeps the name readable when zoomed out; zooming in can
-      // grow it to 16px, which is the size the resting graph used to show.
-      const size = Math.max(nested ? 12 : 13, Math.min(nested ? 15 : 16, (nested ? 12 : 13) * k));
-      if (screenW < 36 || screenH < size + 6) continue;
-      const text = r.label || r.key || '';
+      if (screenW < 56 || screenH < 28) continue;
+      const raw = r.label || r.key || '';
+      if (!raw) continue;
+      const maxW = screenW - padX * 2;
+      const short = raw.includes('/') ? raw.split('/').pop() : raw;
+      const text = ctx.measureText(raw).width <= maxW
+        ? raw
+        : (ctx.measureText(short).width <= maxW ? short : fitText(short, maxW));
       if (!text) continue;
-      ctx.font = `${size}px "JetBrains Mono", ui-monospace, monospace`;
       const lw = ctx.measureText(text).width;
-      if (lw > screenW - 18) continue;
-      const x = vx + r.x0 * k + 10;
-      const y = vy + r.y0 * k + size + 5;
+      const x = vx + r.x0 * k + padX;
+      const y = vy + r.y0 * k + padTop + size - 3;
       const box = {
-        x0: x - 2,
+        x0: x - 4,
         y0: y - size - 2,
-        x1: x + lw + 6,
-        y1: y + 4,
+        x1: x + lw + 8,
+        y1: y + 6,
       };
       if (hits(box)) continue;
-      ctx.globalAlpha = folderFade * (nested ? 0.62 : 0.88);
-      ctx.fillStyle = r.color || '#9397ab';
+      ctx.globalAlpha = folderFade * (nested ? 0.84 : 0.96);
+      ctx.fillStyle = r.color || '#c5c8d8';
       ctx.fillText(text, x, y);
       boxes.push(box);
     }
@@ -1967,7 +2022,7 @@ export class CodeGraphEngine extends React.Component {
       const half = nodeSide(n) * this.view.k / 2;
       const name = item.name.length > 28 ? `${item.name.slice(0, 26)}…` : item.name;
       if (!name) return;
-      ctx.font = `600 11px ${mono}`;
+      ctx.font = `700 12px ${mono}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
       ctx.lineJoin = 'round';
@@ -1975,19 +2030,19 @@ export class CodeGraphEngine extends React.Component {
       const bits = [];
       if (item.changed && n.gitAdds) bits.push({ text: `+${n.gitAdds}`, color: GIT.add });
       if (item.changed && n.gitDels) bits.push({ text: `${bits.length ? ' ' : ''}−${n.gitDels}`, color: GIT.del });
-      ctx.font = `11px ${mono}`;
+      ctx.font = `700 12px ${mono}`;
       const countW = bits.reduce((sum, bit) => sum + ctx.measureText(bit.text).width, 0);
       const width = Math.max(nameW, countW);
       const pad = 4;
       const slots = [
-        item.changed ? sc.y - half - 18 : sc.y + half + 16,
-        item.changed ? sc.y + half + 16 : sc.y - half - 18,
+        item.changed ? sc.y - half - 22 : sc.y + half + 18,
+        item.changed ? sc.y + half + 18 : sc.y - half - 22,
       ];
       let chosen = null;
       for (const nameY of slots) {
-        const countY = bits.length ? (nameY < sc.y ? nameY + 13 : nameY + 14) : nameY;
-        const y0 = Math.min(nameY - 13, countY - 12) - 2;
-        const y1 = Math.max(nameY + 4, countY + 4) + 2;
+        const countY = bits.length ? (nameY < sc.y ? nameY + 14 : nameY + 15) : nameY;
+        const y0 = Math.min(nameY - 16, countY - 14) - 4;
+        const y1 = Math.max(nameY + 6, countY + 8) + 4;
         const box = { x0: sc.x - width / 2 - pad, x1: sc.x + width / 2 + pad, y0, y1 };
         if (!hits(box)) { chosen = { nameY, box }; break; }
       }
@@ -1996,17 +2051,17 @@ export class CodeGraphEngine extends React.Component {
       if (!chosen) return;
       const { nameY, box } = chosen;
       placed.push(box);
-      ctx.font = `600 11px ${mono}`;
+      ctx.font = `700 12px ${mono}`;
       ctx.textAlign = 'center';
       ctx.globalAlpha = item.on || item.changed || item.hoverNode ? 1 : 0.35;
       ctx.lineWidth = 3;
       ctx.strokeStyle = INK.bg;
       ctx.strokeText(name, sc.x, nameY);
-      ctx.fillStyle = item.changed ? '#e9e9ed' : '#b3b6c8';
+      ctx.fillStyle = item.changed ? '#ffffff' : '#d5d8e6';
       ctx.fillText(name, sc.x, nameY);
       if (!bits.length) return;
       const countY = nameY < sc.y ? sc.y - half - 4 : nameY + 13;
-      ctx.font = `11px ${mono}`;
+      ctx.font = `700 12px ${mono}`;
       let cursor = sc.x - countW / 2;
       ctx.textAlign = 'left';
       const joined = bits.map((bit) => bit.text).join('');
@@ -2113,7 +2168,22 @@ export class CodeGraphEngine extends React.Component {
     this.kick();
   }
 
+  enterDefaultFocus() {
+    this.setState({
+      focusOn: true,
+      onlyGit: false,
+      highlightGit: true,
+      focusSeedMode: 'changed',
+      focusHops: this.state.focusHopsTouched ? this.state.focusHops : 1,
+    }, () => {
+      this.applyFilter();
+      this.writeFocusUrl();
+      this.queueFit({ all: true });
+    });
+  }
+
   setFilesMode(mode) {
+    this._viewModePinned = true;
     if (mode === 'focus') {
       const turnOn = () => { if (!this.state.focusOn) this.toggleFocus(); else this.queueFit({ all: true }); };
       if (this.state.onlyGit) this.setState({ onlyGit: false }, () => { this.applyFilter(); turnOn(); });
@@ -2159,7 +2229,9 @@ export class CodeGraphEngine extends React.Component {
 
   resetView() {
     if (this.state.focusOn) this.restoreFocusPositions();
+    this._viewModePinned = false;
     this._gitHighlightPinned = this.state.gitFileCount > 0 ? true : null;
+    const focusOn = !!(this.props.initialOnlyGit && this.state.gitFileCount > 0);
     this.setState({
       folderDepth: 2,
       hideTests: true,
@@ -2169,7 +2241,7 @@ export class CodeGraphEngine extends React.Component {
       highlightGit: this.state.gitFileCount > 0,
       onlyGit: false,
       onlyChangedImports: false,
-      focusOn: false,
+      focusOn,
       focusSeedMode: 'changed',
       focusSeeds: [],
       focusHops: 1,
