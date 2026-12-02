@@ -110,22 +110,23 @@ function linkCurve(l, endAngle) {
   const end = Number.isFinite(endAngle) ? portAtAngle(l.t, endAngle) : nodePort(l.t, l.s.x, l.s.y);
   const dx = end.x - start.x, dy = end.y - start.y;
   const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-  const handle = Math.min(dist * 0.42, Math.max(36, dist * 0.28));
-  const sx = dx / dist, sy = dy / dist;
+  const px = -dy / dist, py = dx / dist;
+  const bow = Math.max(16, dist * 0.18);
   let ox, oy;
   if (Number.isFinite(endAngle)) { ox = Math.cos(endAngle); oy = Math.sin(endAngle); }
   else {
     const nd = Math.hypot(end.x - l.t.x, end.y - l.t.y) || 1;
     ox = (end.x - l.t.x) / nd; oy = (end.y - l.t.y) / nd;
   }
-  const c1 = { x: start.x + sx * handle, y: start.y + sy * handle };
-  const c2 = { x: end.x + ox * handle * 0.72, y: end.y + oy * handle * 0.72 };
+  const c1 = { x: start.x + (dx / dist) * dist * 0.35 + px * bow, y: start.y + (dy / dist) * dist * 0.35 + py * bow };
+  const reach = Math.min(22, Math.max(8, dist * 0.2));
+  const c2 = { x: end.x + ox * reach, y: end.y + oy * reach };
   const mx = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
   return { start, end, c1, c2, cx: mx - dy * 0.08, cy: my + dx * 0.08 };
 }
 function arrowHead(ctx, tip, ang, k) {
-  const len = 6.6 / Math.max(k, 0.05);
-  const half = 2.7 / Math.max(k, 0.05);
+  const len = 8 / Math.max(k, 0.05);
+  const half = 3.3 / Math.max(k, 0.05);
   const ux = Math.cos(ang), uy = Math.sin(ang);
   const px = -uy, py = ux;
   const bx = tip.x - ux * len, by = tip.y - uy * len;
@@ -464,7 +465,9 @@ export class CodeGraphEngine extends React.Component {
     this.nodes = []; this.links = []; this.byId = {};
     this.hover = null; this.hoverHop = null; this.drag = null; this.dragFolder = null; this.pan = null;
     try {
-      this._folderForces = new URLSearchParams(location.search).get('folderGravity') !== '0';
+      const params = new URLSearchParams(location.search);
+      this._folderForces = params.get('folderGravity') !== '0';
+      this._debugRects = params.get('rects') === '1';
     } catch { this._folderForces = true; }
     this.alpha = 1;
     if (p.active !== false && typeof window !== 'undefined') {
@@ -1276,50 +1279,94 @@ export class CodeGraphEngine extends React.Component {
 
   separateFolderGaps() {
     const cells = this.cells;
-    if (!cells || this._folderForces === false) return 0;
+    if (!cells || this._folderForces === false) {
+      this._folderOverlap = 0;
+      return 0;
+    }
     const leaves = Object.values(cells);
-    if (leaves.length < 2) return 0;
+    if (leaves.length < 2) {
+      this._folderOverlap = 0;
+      return 0;
+    }
     const gap = 12 / Math.max(this.view?.k || 1, 0.05);
-    const shift = (b, dx, dy) => {
-      if (!dx && !dy) return;
-      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
-      b.cx += dx; b.cy += dy;
-      for (const n of (this.nodes || [])) {
-        if (n.cellKey !== b.key) continue;
-        n.x += dx; n.y += dy;
-      }
+    const stroke = 0.5 / Math.max(this.view?.k || 1, 0.05);
+    const boxOf = (b) => {
+      const vis = this.folderVisualRect(b);
+      if (!vis) return null;
+      return { x0: vis.x0 - stroke, y0: vis.y0 - stroke, x1: vis.x1 + stroke, y1: vis.y1 + stroke };
     };
-    const rects = () => leaves.map((b) => this.folderVisualRect(b) || { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 });
     let moved = 0;
-    for (let it = 0; it < 120; it++) {
-      const box = rects();
-      const disp = leaves.map(() => ({ x: 0, y: 0 }));
+    for (let it = 0; it < 250; it++) {
+      const box = new Map();
+      for (const b of leaves) {
+        const r = boxOf(b);
+        if (r) box.set(b.key, r);
+      }
       let any = false;
       for (let i = 0; i < leaves.length; i++) {
         for (let j = i + 1; j < leaves.length; j++) {
-          const A = box[i];
-          const B = box[j];
+          const a = leaves[i];
+          const b = leaves[j];
+          const A = box.get(a.key);
+          const B = box.get(b.key);
+          if (!A || !B) continue;
           const ox = Math.min(A.x1, B.x1) + gap - Math.max(A.x0, B.x0);
           const oy = Math.min(A.y1, B.y1) + gap - Math.max(A.y0, B.y0);
           if (ox <= 0 || oy <= 0) continue;
-          const a = leaves[i];
-          const b = leaves[j];
-          const sx = (a.cx + disp[i].x) <= (b.cx + disp[j].x) ? -1 : 1;
-          const sy = (a.cy + disp[i].y) <= (b.cy + disp[j].y) ? -1 : 1;
+          if (a.fixed && b.fixed) continue;
+          const sx = a.cx <= b.cx ? -1 : 1;
+          const sy = a.cy <= b.cy ? -1 : 1;
           const px = ox < oy ? sx * ox : 0;
           const py = ox < oy ? 0 : sy * oy;
-          disp[i].x += px / 2; disp[i].y += py / 2;
-          disp[j].x -= px / 2; disp[j].y -= py / 2;
+          const adx = a.fixed ? 0 : px / 2;
+          const ady = a.fixed ? 0 : py / 2;
+          const bdx = b.fixed ? 0 : -px / 2;
+          const bdy = b.fixed ? 0 : -py / 2;
+          if (a.fixed && !b.fixed) { this.shiftCell(b, -px, -py); B.x0 -= px; B.x1 -= px; B.y0 -= py; B.y1 -= py; }
+          else if (b.fixed && !a.fixed) { this.shiftCell(a, px, py); A.x0 += px; A.x1 += px; A.y0 += py; A.y1 += py; }
+          else {
+            this.shiftCell(a, adx, ady);
+            this.shiftCell(b, bdx, bdy);
+            A.x0 += adx; A.x1 += adx; A.y0 += ady; A.y1 += ady;
+            B.x0 += bdx; B.x1 += bdx; B.y0 += bdy; B.y1 += bdy;
+          }
+          moved = Math.max(moved, Math.abs(px), Math.abs(py));
           any = true;
         }
       }
       if (!any) break;
-      for (let i = 0; i < leaves.length; i++) {
-        shift(leaves[i], disp[i].x, disp[i].y);
-        moved = Math.max(moved, Math.abs(disp[i].x), Math.abs(disp[i].y));
+    }
+    const left = this.countDrawnOverlaps(this.drawnFolderRects());
+    this._folderOverlap = left;
+    console.assert(left === 0, 'folder rects overlap', left);
+    return left > 0 ? Math.max(moved, left) : moved;
+  }
+
+  drawnFolderRects() {
+    return Object.values(this.cells || {}).map((cell) => {
+      const vis = this.folderVisualRect(cell);
+      if (!vis) return null;
+      return { ...cell, x0: vis.x0, y0: vis.y0, x1: vis.x1, y1: vis.y1, depth: cell.depth || 0 };
+    }).filter(Boolean);
+  }
+
+  countDrawnOverlaps(rects) {
+    const k = Math.max(this.view?.k || 1, 0.05);
+    const stroke = 0.5 / k;
+    const gap = 12 / k;
+    let n = 0;
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const ax0 = a.x0 - stroke, ay0 = a.y0 - stroke, ax1 = a.x1 + stroke, ay1 = a.y1 + stroke;
+        const bx0 = b.x0 - stroke, by0 = b.y0 - stroke, bx1 = b.x1 + stroke, by1 = b.y1 + stroke;
+        const ox = Math.min(ax1, bx1) + gap - Math.max(ax0, bx0);
+        const oy = Math.min(ay1, by1) + gap - Math.max(ay0, by0);
+        if (ox > 0.25 && oy > 0.25) n += 1;
       }
     }
-    return moved;
+    return n;
   }
 
   toWorld(px, py) { return { x: (px - this.view.x) / this.view.k, y: (py - this.view.y) / this.view.k }; }
@@ -1543,8 +1590,9 @@ export class CodeGraphEngine extends React.Component {
       } else this._settle = 0;
     }
     if (this.dirty) { this.draw(); this.dirty = false; }
-    this.syncCaptureReady(settled && !this._needsFit && !!(this.nodes && this.nodes.length));
-    if (!settled || this._needsFit) this._raf = requestAnimationFrame(this.tick);
+    const gapsClear = this._folderForces === false || this._folderOverlap === 0;
+    this.syncCaptureReady(settled && !this._needsFit && gapsClear && !!(this.nodes && this.nodes.length));
+    if (!settled || this._needsFit || !gapsClear) this._raf = requestAnimationFrame(this.tick);
   };
 
   /** Screenshot hook: ready only after the layout has settled. Flow view sets the same attributes. */
@@ -1652,21 +1700,14 @@ export class CodeGraphEngine extends React.Component {
     const bodies = [...frames, ...Object.values(cells)];
     if (bodies.length < 2) return 0;
     if (this._folderForces === false) return 0;
-    const FOLDER_IMPORT_ATTRACT = 0.2;
-    const FOLDER_CENTER = 0.004;
+    const FOLDER_IMPORT_ATTRACT = 1.6;
+    const FOLDER_CENTER = 0.003;
     const FOLDER_DAMP = 0.62;
-    const FOLDER_SPEED = 22;
-    const gap = 12 / Math.max(this.view?.k || 1, 0.05);
-    const children = new Map();
-    for (const b of bodies) {
-      const list = children.get(b.parentKey || '') || [];
-      list.push(b);
-      children.set(b.parentKey || '', list);
-    }
+    const FOLDER_SPEED = 40;
     const leafWeight = new Map();
     const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
     for (const l of (this.activeLinks || this.links)) {
-      if (!l?.s || !l?.t || l.kind !== 'import') continue;
+      if (!l?.s || !l?.t || l.s.off || l.t.off) continue;
       const a = l.s.cellKey;
       const b = l.t.cellKey;
       if (!a || !b || a === b) continue;
@@ -1701,95 +1742,39 @@ export class CodeGraphEngine extends React.Component {
       if (Math.abs(b.vy) < 0.02) b.vy = 0;
     }
     const before = new Map(leaves.map((b) => [b.key, { cx: b.cx, cy: b.cy }]));
-    const shiftBody = (b, dx, dy) => {
-      if (!dx && !dy) return;
-      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
-      b.cx += dx; b.cy += dy;
-    };
-    const hitOff = new Map();
-    for (const b of leaves) {
-      const vis = this.folderVisualRect(b) || { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
-      hitOff.set(b.key, { x0: vis.x0 - b.cx, y0: vis.y0 - b.cy, x1: vis.x1 - b.cx, y1: vis.y1 - b.cy });
-    }
     for (const b of leaves) {
       if (b.fixed) continue;
-      shiftBody(b, Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vx)), Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vy)));
+      this.shiftCell(b, Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vx)), Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vy)));
     }
-    const hit = (b) => {
-      const o = hitOff.get(b.key);
-      return { x0: b.cx + o.x0, y0: b.cy + o.y0, x1: b.cx + o.x1, y1: b.cy + o.y1 };
-    };
-    for (let it = 0; it < 28; it++) {
-      let moved = false;
-      for (let i = 0; i < leaves.length; i++) {
-        for (let j = i + 1; j < leaves.length; j++) {
-          const a = leaves[i];
-          const b = leaves[j];
-          const A = hit(a);
-          const B = hit(b);
-          const ox = Math.min(A.x1, B.x1) + gap - Math.max(A.x0, B.x0);
-          const oy = Math.min(A.y1, B.y1) + gap - Math.max(A.y0, B.y0);
-          if (ox <= 0 || oy <= 0) continue;
-          if (a.fixed && b.fixed) continue;
-          const sx = a.cx <= b.cx ? -1 : 1;
-          const sy = a.cy <= b.cy ? -1 : 1;
-          const px = ox < oy ? sx * ox : 0;
-          const py = ox < oy ? 0 : sy * oy;
-          if (a.fixed) shiftBody(b, -px, -py);
-          else if (b.fixed) shiftBody(a, px, py);
-          else { shiftBody(a, px / 2, py / 2); shiftBody(b, -px / 2, -py / 2); }
-          moved = true;
-        }
-      }
-      if (!moved) break;
-    }
-    const wrap = (frame) => {
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const c of children.get(frame.key) || []) {
-        const r = cells[c.key] ? hit(c) : wrap(c);
-        if (!r) continue;
-        x0 = Math.min(x0, r.x0); y0 = Math.min(y0, r.y0);
-        x1 = Math.max(x1, r.x1); y1 = Math.max(y1, r.y1);
-      }
-      if (!Number.isFinite(x0)) return null;
-      frame.x0 = x0; frame.y0 = y0; frame.x1 = x1; frame.y1 = y1;
-      frame.cx = (x0 + x1) / 2; frame.cy = (y0 + y1) / 2;
-      return frame;
-    };
-    for (const frame of frames) if (!frame.parentKey) wrap(frame);
-    let overlap = 0;
-    for (let i = 0; i < leaves.length; i++) {
-      for (let j = i + 1; j < leaves.length; j++) {
-        const A = hit(leaves[i]);
-        const B = hit(leaves[j]);
-        const ox = Math.min(A.x1, B.x1) + gap - Math.max(A.x0, B.x0);
-        const oy = Math.min(A.y1, B.y1) + gap - Math.max(A.y0, B.y0);
-        if (ox > 0 && oy > 0) overlap = Math.max(overlap, Math.min(ox, oy));
-      }
-    }
+    const overlap = this.separateFolderGaps();
     let move = overlap;
     for (const b of leaves) {
       const prev = before.get(b.key);
-      const dx = b.cx - prev.cx;
-      const dy = b.cy - prev.cy;
-      move = Math.max(move, Math.abs(dx), Math.abs(dy));
-      for (const n of (this.nodes || [])) {
-        if (n.cellKey !== b.key) continue;
-        n.x += dx;
-        n.y += dy;
-      }
+      move = Math.max(move, Math.abs(b.cx - prev.cx), Math.abs(b.cy - prev.cy));
     }
     return move;
+  }
+
+  shiftCell(b, dx, dy) {
+    if (!b || (!dx && !dy)) return;
+    b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
+    b.cx += dx; b.cy += dy;
+    for (const n of (this.nodes || [])) {
+      if (n.cellKey !== b.key) continue;
+      n.x += dx; n.y += dy;
+    }
   }
 
   folderVisualRect(cell) {
     const k = Math.max(this.view?.k || 1, 0.05);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     let any = false;
+    let changed = 0;
     for (const n of (this.nodes || [])) {
       if (n.cellKey !== cell.key || n.off) continue;
       any = true;
       const square = !n.isEndpoint && (n.gitChanged || n.gitStatus);
+      if (square) changed += 1;
       const hw = square ? nodeSide(n) / 2 : extents(n).hw;
       const hh = square ? nodeSide(n) / 2 : extents(n).hh;
       x0 = Math.min(x0, n.x - hw);
@@ -1797,6 +1782,7 @@ export class CodeGraphEngine extends React.Component {
       y0 = Math.min(y0, n.y - hh);
       y1 = Math.max(y1, n.y + hh);
       if (!square) continue;
+      if (k < 0.6 && changed > 1) continue;
       const raw = String(n.name || n.label || '');
       const name = raw.length > 28 ? raw.slice(0, 26) : raw;
       const textW = Math.max(name.length, 4) * 6.6 + 18;
@@ -1804,6 +1790,9 @@ export class CodeGraphEngine extends React.Component {
       x0 = Math.min(x0, n.x - half);
       x1 = Math.max(x1, n.x + half);
       y0 = Math.min(y0, n.y - hh - (4 + 18) / k);
+    }
+    if (k < 0.6 && changed > 1) {
+      y0 -= (4 + 16) / k;
     }
     if (!any || !Number.isFinite(x0)) return null;
     const pad = this.state.focusOn ? 10 : 16;
@@ -1962,6 +1951,55 @@ export class CodeGraphEngine extends React.Component {
 
     this.cells = cells;
     this.frames = frames;
+    this.seedFolderAffinity();
+  }
+
+  seedFolderAffinity() {
+    if (this._folderForces === false) return;
+    const cells = Object.values(this.cells || {});
+    if (cells.length < 2) return;
+    const weight = new Map();
+    const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    for (const l of this.links || []) {
+      if (!l?.s || !l?.t) continue;
+      const a = l.s.cellKey;
+      const b = l.t.cellKey;
+      if (!a || !b || a === b) continue;
+      const key = pair(a, b);
+      weight.set(key, (weight.get(key) || 0) + 1);
+    }
+    const by = Object.fromEntries(cells.map((c) => [c.key, c]));
+    for (let iter = 0; iter < 70; iter++) {
+      for (const [key, count] of weight) {
+        const [ka, kb] = key.split('|');
+        const a = by[ka];
+        const b = by[kb];
+        if (!a || !b) continue;
+        const dx = b.cx - a.cx;
+        const dy = b.cy - a.cy;
+        const d = Math.hypot(dx, dy) || 1;
+        const step = Math.min(48, 10 + count * 4);
+        const ux = (dx / d) * step;
+        const uy = (dy / d) * step;
+        this.shiftCell(a, ux * 0.5, uy * 0.5);
+        this.shiftCell(b, -ux * 0.5, -uy * 0.5);
+      }
+      for (let i = 0; i < cells.length; i++) {
+        for (let j = i + 1; j < cells.length; j++) {
+          const a = cells[i];
+          const b = cells[j];
+          const ox = Math.min(a.x1, b.x1) + 28 - Math.max(a.x0, b.x0);
+          const oy = Math.min(a.y1, b.y1) + 28 - Math.max(a.y0, b.y0);
+          if (ox <= 0 || oy <= 0) continue;
+          const sx = a.cx <= b.cx ? -1 : 1;
+          const sy = a.cy <= b.cy ? -1 : 1;
+          const px = ox < oy ? sx * ox : 0;
+          const py = ox < oy ? 0 : sy * oy;
+          this.shiftCell(a, px / 2, py / 2);
+          this.shiftCell(b, -px / 2, -py / 2);
+        }
+      }
+    }
   }
 
   // keep every node inside its folder's cell
@@ -1989,12 +2027,10 @@ export class CodeGraphEngine extends React.Component {
 
     if (!this.cells) this.buildCells(this.active || this.nodes);
     if (this._folderForces !== false) this.separateFolderGaps();
-    const rects = Object.values(this.cells || {}).map((cell) => {
-      const vis = this.folderVisualRect(cell);
-      if (!vis) return null;
-      return { ...cell, ...vis, depth: cell.depth || 0 };
-    }).filter(Boolean);
+    const rects = this.drawnFolderRects();
     this.rects = rects;
+    this._folderOverlap = this._folderForces === false ? 0 : this.countDrawnOverlaps(rects);
+    console.assert(this._folderOverlap === 0, 'folder rects overlap', this._folderOverlap);
     const folderFade = (this.hover || (this.state.selId && this.byId[this.state.selId])) ? 0.45 : 1;
     ctx.lineWidth = 1 / k;
     for (const r of rects) {
@@ -2007,6 +2043,17 @@ export class CodeGraphEngine extends React.Component {
       ctx.globalAlpha = folderFade * (nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5);
       ctx.strokeStyle = r.color;
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.stroke();
+    }
+    if (this._debugRects) {
+      const stroke = 0.5 / Math.max(k, 0.05);
+      ctx.save();
+      ctx.strokeStyle = '#ff2bd6';
+      ctx.lineWidth = 2 / Math.max(k, 0.05);
+      ctx.setLineDash([5 / k, 3 / k]);
+      for (const r of rects) {
+        ctx.strokeRect(r.x0 - stroke, r.y0 - stroke, (r.x1 - r.x0) + stroke * 2, (r.y1 - r.y0) + stroke * 2);
+      }
+      ctx.restore();
     }
     this._frameLabels = rects.map((r) => ({
       text: r.label || r.key, color: r.color, nested: (r.depth || 0) > 0,
@@ -2064,7 +2111,7 @@ export class CodeGraphEngine extends React.Component {
           sy += l.s.y - l.t.y;
         }
         const mean = Math.atan2(sy, sx);
-        const span = Math.min(Math.PI * 1.65, Math.PI * 0.85 + list.length * 0.18);
+        const span = Math.min(Math.PI * 0.95, 0.45 + list.length * 0.12);
         list.sort((a, b) => Math.atan2(a.s.y - a.t.y, a.s.x - a.t.x) - Math.atan2(b.s.y - b.t.y, b.s.x - b.t.x));
         list.forEach((l, i) => {
           const t = list.length === 1 ? 0.5 : i / (list.length - 1);
@@ -2100,7 +2147,7 @@ export class CodeGraphEngine extends React.Component {
       } else {
         ctx.strokeStyle = (nodeOn && other?.gcolor) ? other.gcolor : (isCall ? INK.call : TEAL);
         const hot = nodeOn || hoverHop || selectedHop;
-        ctx.globalAlpha = hot ? 0.92 : (focus ? 0.1 : 0.4);
+        ctx.globalAlpha = hot ? 0.95 : 0.6;
         if (contextEdge && !nodeOn) ctx.globalAlpha = 0.07;
         if (dim && !nodeOn) ctx.globalAlpha *= 0.35;
         ctx.lineWidth = strokePx;
@@ -2110,14 +2157,9 @@ export class CodeGraphEngine extends React.Component {
       ctx.lineJoin = 'round';
       const tangentX = c.end.x - c.c2.x;
       const tangentY = c.end.y - c.c2.y;
-      const tangent = Math.hypot(tangentX, tangentY) || 1;
-      const ux = tangentX / tangent, uy = tangentY / tangent;
-      const stop = 0.6 / Math.max(k, 0.05);
-      const endX = c.end.x - ux * stop;
-      const endY = c.end.y - uy * stop;
       ctx.beginPath();
       ctx.moveTo(c.start.x, c.start.y);
-      ctx.bezierCurveTo(c.c1.x, c.c1.y, c.c2.x, c.c2.y, endX, endY);
+      ctx.bezierCurveTo(c.c1.x, c.c1.y, c.c2.x, c.c2.y, c.end.x, c.end.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
@@ -2127,7 +2169,7 @@ export class CodeGraphEngine extends React.Component {
 
       if (!typed) {
         ctx.fillStyle = ctx.strokeStyle;
-        arrowHead(ctx, c.end, Math.atan2(uy, ux), k);
+        arrowHead(ctx, c.end, Math.atan2(tangentY, tangentX), k);
       }
     }
 
@@ -2397,7 +2439,42 @@ export class CodeGraphEngine extends React.Component {
     });
     const placed = [...(this._folderLabelBoxes || [])];
     const hits = (b) => placed.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0);
+    const k = this.view?.k || 1;
+    const skip = new Set();
+    if (k < 0.6) {
+      const byCell = new Map();
+      for (const item of queue) {
+        if (!item.changed || item.hoverNode) continue;
+        const key = item.n.cellKey || '';
+        const list = byCell.get(key) || [];
+        list.push(item);
+        byCell.set(key, list);
+      }
+      ctx.save();
+      ctx.font = `600 12px ${mono}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      for (const list of byCell.values()) {
+        if (list.length < 2) continue;
+        for (const item of list) skip.add(item);
+        let sx = 0, top = Infinity;
+        for (const item of list) {
+          const p = this.worldToScreen(item.n.x, item.n.y);
+          sx += p.x;
+          const half = (item.n.isEndpoint ? (item.n.r || 6) : nodeSide(item.n) / 2) * k;
+          top = Math.min(top, p.y - half);
+        }
+        const text = `${list.length} changed`;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = INK.bg;
+        ctx.strokeText(text, sx / list.length, top - 6);
+        ctx.fillStyle = '#e9e9ed';
+        ctx.fillText(text, sx / list.length, top - 6);
+      }
+      ctx.restore();
+    }
     const drawOne = (item) => {
+      if (skip.has(item) && !item.hoverNode) return;
       const n = item.n;
       const sc = this.worldToScreen(n.x, n.y);
       const square = item.changed && !n.isEndpoint;
