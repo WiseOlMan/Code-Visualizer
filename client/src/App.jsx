@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { CodeExplorer } from './CodeExplorer.jsx';
-import { FlowView } from './FlowView.jsx';
-import { readExplorerView, writeExplorerParams } from './explorerView.js';
-import { classifyCompareResult, publishGraphReadiness, resolveGraphReadiness } from './graphReadiness.js';
+import { CodeExplorer } from './chrome/CodeExplorer.jsx';
+import { FlowView } from './chrome/FlowView.jsx';
+import { readExplorerView, writeExplorerParams } from './chrome/explorerView.js';
+import { classifyCompareResult, publishGraphReadiness, resolveGraphReadiness } from './chrome/graphReadiness.js';
 
 const SESSION_KEY = 'code-explorer-session';
 

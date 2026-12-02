@@ -1,18 +1,15 @@
 import React from 'react';
 import {
   computeFocusView,
-  createNodeIdIndex,
   decodeFocusQuery,
   defaultHops,
   encodeFocusQuery,
   focusStateJson,
   formatShaPill,
   isTestPath,
-  normalizeGraphId,
-  resolveChangedNodeId,
   shortDirLabel,
 } from './focusView.js';
-import { radiusFromLines, sideFromRadius, fillFractions, fallbackSummary } from './diffMark.js';
+import { drawDiffBadge } from './diffBadge.js';
 
 
 const asset = (_id, fallback) => fallback;
@@ -67,9 +64,6 @@ function hopLabelOf(l) {
 function hopKeyOf(l) {
   if (!l) return null;
   return l._key || `${l.kind}|${l.s?.id || ''}=>${l.t?.id || ''}|${hopLabelOf(l)}`;
-}
-function nodeSide(n) {
-  return sideFromRadius(n?.r);
 }
 function linkCurve(l) {
   const end = l.t.isEndpoint ? socketPort(l.t, l.s.x, l.s.y) : { x: l.t.x, y: l.t.y };
@@ -380,8 +374,7 @@ export class CodeGraphEngine extends React.Component {
   state = {
     query: '', selId: null, selHopKey: null, code: null, codeDiff: null, sigTick: 0, labelTick: 0, panelTab: 'details',
     folderDepth: 2, hideTests: true, hideGenerated: true,
-    showCalls: true, showHops: true, highlightGit: true, onlyGit: false, onlyChangedImports: false,
-    hoverId: null, zoomPct: 100,
+    showCalls: true, showHops: true, highlightGit: true, onlyGit: false,
     branchInput: '', compareInput: '',
     stats: '', repoName: '',
     gitSummary: '', gitHeadLabel: '', gitBaseLabel: '', gitPr: null, gitBaseNote: '', gitBaseSource: '',
@@ -396,20 +389,14 @@ export class CodeGraphEngine extends React.Component {
     this.canvasRef = React.createRef();
     this.legendRef = React.createRef();
     this.hopCardRef = React.createRef();
-    this.tipRef = React.createRef();
     this.view = { x: 0, y: 0, k: 1 };
     this.nodes = []; this.links = []; this.byId = {};
-    this.hover = null; this.hoverHop = null; this.drag = null; this.dragFolder = null; this.pan = null;
-    try {
-      const params = new URLSearchParams(location.search);
-      this._folderForces = params.get('folderGravity') !== '0';
-      this._debugRects = params.get('rects') === '1';
-    } catch { this._folderForces = true; }
+    this.hover = null; this.hoverHop = null; this.drag = null; this.pan = null;
     this.alpha = 1;
+    if (p.initialOnlyGit) this.state = { ...this.state, onlyGit: true };
     if (p.active !== false && typeof window !== 'undefined') {
       const fromUrl = decodeFocusQuery(window.location.search);
       if (fromUrl.on) {
-        this._viewModePinned = true;
         this.state = {
           ...this.state,
           focusOn: true,
@@ -509,9 +496,6 @@ export class CodeGraphEngine extends React.Component {
   }
 
   componentDidUpdate(prev) {
-    if (this.props.layoutEpoch !== prev.layoutEpoch) {
-      this._reportedEpoch = null;
-    }
     if (prev.active !== this.props.active) {
       if (this.props.active === false) this.pauseEngine();
       else {
@@ -524,11 +508,6 @@ export class CodeGraphEngine extends React.Component {
     }
     if (this.props.focusToken && this.props.focusToken !== prev.focusToken && this.props.focusNodeId) {
       this.select(this.props.focusNodeId);
-      if (this.props.focusPanel === 'source') this.setState({ panelTab: 'source' });
-    }
-    this.publishApi();
-    if (this.hover || this.state.hoverId) {
-      requestAnimationFrame(() => { if (!this._dead) this.positionTooltip(); });
     }
     if (prev.viewActive !== this.props.viewActive) {
       this.syncCaptureReady(!!this._captureReady);
@@ -536,9 +515,6 @@ export class CodeGraphEngine extends React.Component {
     if (prev.sidebarOpen !== this.props.sidebarOpen) {
       this._legendDrawn = false;
       requestAnimationFrame(() => { this.resize(); this.kick(0.02); });
-    }
-    if (!prev.initialOnlyGit && this.props.initialOnlyGit && !this._viewModePinned && this.state.gitFileCount > 0 && !this.state.focusOn) {
-      this.enterDefaultFocus();
     }
     if (prev.reloadToken !== this.props.reloadToken) {
       this._legendDrawn = false;
@@ -712,7 +688,7 @@ export class CodeGraphEngine extends React.Component {
     return linkList;
   }
 
-  fitNodes(ns, { pad = 56, maxK = 2.6, minSpan = 80, padRight = 0, padBottom = 72 } = {}) {
+  fitNodes(ns, { pad = 56, maxK = 2.6, minSpan = 80 } = {}) {
     if (!ns?.length || !this.w || !this.h) return;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const n of ns) {
@@ -724,14 +700,12 @@ export class CodeGraphEngine extends React.Component {
     const midX = (x0 + x1) / 2, midY = (y0 + y1) / 2;
     if (x1 - x0 < minSpan) { x0 = midX - minSpan / 2; x1 = midX + minSpan / 2; }
     if (y1 - y0 < minSpan) { y0 = midY - minSpan / 2; y1 = midY + minSpan / 2; }
-    const padL = pad, padT = pad + 8, padR = pad + padRight, padB = pad + padBottom;
-    const availW = Math.max(80, this.w - padL - padR), availH = Math.max(80, this.h - padT - padB);
+    const availW = this.w - pad * 2, availH = this.h - pad * 2;
     const k = Math.min(maxK, Math.max(0.18, Math.min(availW / (x1 - x0 || 1), availH / (y1 - y0 || 1))));
     this.view.k = k;
-    this.view.x = padL + (availW - (x1 - x0) * k) / 2 - x0 * k;
-    this.view.y = padT + (availH - (y1 - y0) * k) / 2 - y0 * k;
+    this.view.x = pad + (availW - (x1 - x0) * k) / 2 - x0 * k;
+    this.view.y = pad + (availH - (y1 - y0) * k) / 2 - y0 * k;
     this.dirty = true;
-    this.noteZoom();
     this.kick();
   }
 
@@ -741,8 +715,8 @@ export class CodeGraphEngine extends React.Component {
     if (!node) return;
     const ns = this.neighborsOf(node);
     // Sparse leaves get a comfortable close-up; dense hubs size to their bbox.
-    const minSpan = ns.length <= 3 ? 180 : 120;
-    this.fitNodes(ns, { pad: 72, maxK: 2.15, minSpan, padRight: 400, padBottom: 88 });
+    const minSpan = ns.length <= 3 ? 140 : 80;
+    this.fitNodes(ns, { pad: 64, maxK: ns.length <= 3 ? 4 : 2.8, minSpan });
   }
 
   /** Queue a camera refit. While a node is selected, keep focus on its neighborhood. */
@@ -770,6 +744,7 @@ export class CodeGraphEngine extends React.Component {
     this._forceFitAll = false;
     this._needsFit = false;
     this._settle = 0;
+    this.props.onSelect?.(node ? { id: node.id, label: node.label, path: node.id } : null);
     if (node) this.fitSelection(node);
     const openSource = !!(node && node.gitChanged);
     this.setState({
@@ -788,7 +763,7 @@ export class CodeGraphEngine extends React.Component {
         this.fitSelection(this.byId[node.id] || node);
       });
     });
-    if (!node) { this.fit(); this.kick(); return; }
+    if (!node) { this.kick(); return; }
     this.source(node.id).then(t => { if (this.state.selId === node.id) this.setState({ code: t }); });
     if (node.gitChanged) {
       this.sourceDiff(node.id).then((d) => {
@@ -865,16 +840,13 @@ export class CodeGraphEngine extends React.Component {
       const gi = this.groups.keys.indexOf(g.key);
       const a = ((gi < 0 ? this.groups.keys.length : gi) / (this.groups.keys.length + 1)) * Math.PI * 2;
       const weight = (base.inDeg || 0) + (callIn[id] || 0);
-      const lines = base.lines || 0;
       return {
         ...base, g: g.label, gkey: g.key, gcolor: g.color, color: meta ? INK.call : g.color,
         isEndpoint: !!meta, url: meta ? meta.url : null,
         label: displayName(id, meta ? meta.url : null),
-        lines,
         x: W / 2 + Math.cos(a) * Math.min(W, H) * 0.3 + (Math.random() - 0.5) * 110,
         y: H / 2 + Math.sin(a) * Math.min(W, H) * 0.3 + (Math.random() - 0.5) * 110,
-        vx: 0, vy: 0,
-        r: 3.5 + Math.sqrt(weight) * 3.2,
+        vx: 0, vy: 0, r: 3.5 + Math.sqrt(weight) * 3.2,
       };
     });
     // endpoints keep their folder colour as a tint but read as sockets;
@@ -920,59 +892,18 @@ export class CodeGraphEngine extends React.Component {
     });
     this.applyGitOverlay(this.props.gitInfo);
     this.kick(1);
-    this.publishApi();
-    requestAnimationFrame(() => { if (!this._dead) this.positionTooltip(); });
-  }
-
-  settleOverlay(epoch, patch, after) {
-    const generation = (this._overlayGen = (this._overlayGen || 0) + 1);
-    this.setState(patch, () => {
-      if (this._dead || this._overlayGen !== generation) return;
-      if (after) after();
-      this._overlaySettled = this.props.layoutEpoch === epoch;
-      this.kick();
-    });
-  }
-
-  gitMarksMissing(byStatus) {
-    if (!this.nodes?.length) return false;
-    for (const n of this.nodes) {
-      const want = byStatus.get(n.id) || null;
-      if ((n.gitStatus || null) !== want || !!n.gitChanged !== !!want) return true;
-    }
-    for (const id of byStatus.keys()) {
-      if (!this.byId?.[id]) return true;
-    }
-    return false;
   }
 
   applyGitOverlay(gitInfo) {
-    const epoch = this.props.layoutEpoch || '';
-    this._overlaySettled = false;
     const files = gitInfo?.files || [];
     const byStatus = new Map();
-    const byDiff = new Map();
     const rank = { A: 3, M: 2, D: 1 };
-    const idIndex = createNodeIdIndex((this.nodes || []).filter((n) => !n.gitGhost).map((n) => n.id));
     for (const f of files) {
-      const rawId = f.graphId || f.path || '';
-      if (!rawId) continue;
+      if (!f.graphId) continue;
       const st = normGitStatus(f.status);
       if (!st) continue;
-      // Prefer the real node id. Unmatched deletions keep a normalized id so a ghost can still appear.
-      const nodeId = resolveChangedNodeId(rawId, idIndex) || null;
-      const id = nodeId || (st === 'D' ? normalizeGraphId(rawId) : null);
-      if (!id) continue;
-      const prev = byStatus.get(id);
-      if (!prev || (rank[st] || 0) > (rank[prev] || 0)) {
-        byStatus.set(id, st);
-        byDiff.set(id, {
-          additions: Number(f.additions) || 0,
-          deletions: Number(f.deletions) || 0,
-          summary: f.summary || '',
-          lines: Number(f.lines) || 0,
-        });
-      }
+      const prev = byStatus.get(f.graphId);
+      if (!prev || (rank[st] || 0) > (rank[prev] || 0)) byStatus.set(f.graphId, st);
     }
 
     const overlaySig = [...byStatus.entries()].sort((a, b) => a[0].localeCompare(b[0]))
@@ -1008,12 +939,10 @@ export class CodeGraphEngine extends React.Component {
       gitFileCount: byStatus.size,
       gitCounts: counts,
     };
-    // A graph rebuild replaces nodes and drops git flags. The change-set signature
-    // can match while every node is unmarked — "Changed only" then hides the repo.
-    const marksMissing = this.gitMarksMissing(byStatus);
-    if (overlaySig === this._gitOverlaySig && this.nodes?.length && !marksMissing) {
+    if (overlaySig === this._gitOverlaySig && this.nodes?.length) {
+      // Same change set — refresh banner fields only, don't rebuild nodes/layout.
       const missing = gitInfo?.missingFromGraph?.length || 0;
-      this.settleOverlay(epoch, {
+      this.setState({
         gitStale: !!gitInfo?.stale,
         gitMissing: missing,
         gitSourcesNewer: gitInfo?.sourcesNewer?.length || 0,
@@ -1036,12 +965,6 @@ export class CodeGraphEngine extends React.Component {
       n.gitStatus = byStatus.get(n.id) || null;
       n.gitChanged = !!n.gitStatus;
       n.gitGhost = false;
-      const diff = byDiff.get(n.id);
-      n.gitAdds = diff?.additions || (n.gitStatus === 'A' ? (n.lines || 0) : 0);
-      n.gitDels = diff?.deletions || 0;
-      n.gitSummary = diff?.summary || '';
-      if (!n.lines && diff?.lines) n.lines = diff.lines;
-      if (n.gitStatus === 'A' && !n.lines && n.gitAdds) n.lines = n.gitAdds;
     }
 
     // Deletions still show when the file remains in the last graph; if it's
@@ -1063,10 +986,6 @@ export class CodeGraphEngine extends React.Component {
           color: GIT.del,
           gitStatus: 'D', gitChanged: true, gitGhost: true,
           inDeg: 0, outDeg: 0, isEndpoint: false, url: null,
-          gitAdds: byDiff.get(graphId)?.additions || 0,
-          gitDels: byDiff.get(graphId)?.deletions || 0,
-          gitSummary: byDiff.get(graphId)?.summary || '',
-          lines: byDiff.get(graphId)?.deletions || 24,
           x: (anchor?.x ?? W / 2) + (Math.random() - 0.5) * 40,
           y: (anchor?.y ?? H / 2) + (Math.random() - 0.5) * 40,
           vx: 0, vy: 0, r: 5.5,
@@ -1092,29 +1011,20 @@ export class CodeGraphEngine extends React.Component {
     if (!gitFileCount) {
       patch.highlightGit = false;
       patch.onlyGit = false;
-      if (!this._viewModePinned) patch.focusOn = false;
       this._gitHighlightPinned = null;
-    } else if (this._viewModePinned) {
-      patch.highlightGit = this._gitHighlightPinned == null ? true : this._gitHighlightPinned;
-    } else if (this.props.initialOnlyGit) {
-      // Default open is Focus: changed files plus one hop. All files is a toggle.
-      patch.highlightGit = true;
-      patch.onlyGit = false;
-      patch.focusOn = true;
-      patch.focusSeedMode = 'changed';
-      if (!this.state.focusHopsTouched) patch.focusHops = 1;
     } else if (this._gitHighlightPinned == null) {
       patch.highlightGit = true;
+      if (this.props.initialOnlyGit) patch.onlyGit = true;
     } else {
       patch.highlightGit = this._gitHighlightPinned;
     }
-    this.settleOverlay(epoch, patch, () => {
+    this.setState(patch, () => {
       this.applyFilter();
-      this._focusedGitOnce = true;
-      if (patch.focusOn) this.writeFocusUrl();
-      // Fit after the next simulation step, which seeds files into folder cells.
-      // Fitting here would frame the pre-layout cluster and leave the camera zoomed out.
-      this.queueFit({ all: true });
+      if (this.props.initialOnlyGit && gitFileCount && !this._focusedGitOnce) {
+        this._focusedGitOnce = true;
+        const ns = (this.nodes || []).filter((n) => n.gitChanged && !n.off);
+        if (ns.length) this.fitNodes(ns, { pad: 64, maxK: 2.8 });
+      }
     });
   }
 
@@ -1124,22 +1034,23 @@ export class CodeGraphEngine extends React.Component {
     const showCalls = this.state.showCalls;
     const showHops = this.state.showHops !== false;
     const onlyGit = this.state.onlyGit;
-    const onlyChangedImports = this.state.onlyChangedImports;
-    const testOff = (n) => hideTests && isTestPath(n?.id || n?.name || '');
-    const genOff = (n) => hideGenerated && isGenerated(n?.id);
     for (const n of this.nodes) {
-      // Changed files stay in the "Changed only" view. Hide tests / generated
-      // still apply, including *.test.*, *.spec.*, __tests__/, tests/, and test/.
-      const noise = testOff(n) || genOff(n);
-      if (onlyGit && this._gitOverlaySig != null) n.off = !n.gitChanged || noise;
-      else n.off = noise;
+      // "Changed only" wins: show every git-touched file (incl. tests) and keep
+      // folder cells rebuilt from that set so foldering stays intact.
+      if (onlyGit) {
+        n.off = !n.gitChanged;
+      } else {
+        n.off =
+          (hideTests && /\.(test|spec)\.[jt]sx?$/.test(n.name || '')) ||
+          (hideGenerated && isGenerated(n.id));
+      }
     }
     // Typed hops (Prisma, jobs, method calls) should still reach their target
     // when "changed files only" is on — otherwise the write/job disappears.
     if (onlyGit && showHops) {
       for (const l of this.links) {
         if (!hopKindOf(l)) continue;
-        if (l.s?.gitChanged && l.t && !testOff(l.t) && !genOff(l.t)) l.t.off = false;
+        if (l.s?.gitChanged && l.t) l.t.off = false;
       }
     }
     for (const l of this.links) {
@@ -1153,7 +1064,7 @@ export class CodeGraphEngine extends React.Component {
           off = true;
         }
       }
-      if (!off && (onlyGit || onlyChangedImports)) {
+      if (!off && onlyGit) {
         if (hopKindOf(l)) off = !l.s.gitChanged;
         else if (!l.s.gitChanged || !l.t.gitChanged) off = true;
       }
@@ -1164,8 +1075,6 @@ export class CodeGraphEngine extends React.Component {
     this.activeLinks = this.links.filter(l => !l.off);
     if (this.state.focusOn) this.applyFocusOverlay();
     else this.clearFocusMarks();
-    const shown = (this.active || []).length;
-    if (!this._dead && shown !== this.state.shownCount) this.setState({ shownCount: shown });
     this.kick(0.5);
   }
 
@@ -1193,106 +1102,13 @@ export class CodeGraphEngine extends React.Component {
       x0 = Math.min(x0, r.x0); x1 = Math.max(x1, r.x1);
       y0 = Math.min(y0, r.y0); y1 = Math.max(y1, r.y1);
     }
-    const padL = 48, padT = 36, padR = 48, padB = 72;
-    const availW = Math.max(80, this.w - padL - padR), availH = Math.max(80, this.h - padT - padB);
+    const pad = 34;
+    const availW = this.w - pad * 2, availH = this.h - pad * 2;
     const k = Math.min(2, Math.max(0.12, Math.min(availW / (x1 - x0 || 1), availH / (y1 - y0 || 1))));
     this.view.k = k;
-    this.view.x = padL + (availW - (x1 - x0) * k) / 2 - x0 * k;
-    this.view.y = padT + (availH - (y1 - y0) * k) / 2 - y0 * k;
+    this.view.x = pad + (availW - (x1 - x0) * k) / 2 - x0 * k;
+    this.view.y = pad + (availH - (y1 - y0) * k) / 2 - y0 * k;
     this.dirty = true;
-    this.noteZoom();
-  }
-
-  separateFolderGaps() {
-    const cells = this.cells;
-    if (!cells || this._folderForces === false) {
-      this._folderOverlap = 0;
-      return 0;
-    }
-    const leaves = Object.values(cells);
-    if (leaves.length < 2) {
-      this._folderOverlap = 0;
-      return 0;
-    }
-    const gap = 12 / Math.max(this.view?.k || 1, 0.05);
-    const stroke = 0.5 / Math.max(this.view?.k || 1, 0.05);
-    const boxOf = (b) => {
-      const vis = this.folderVisualRect(b);
-      if (!vis) return null;
-      return { x0: vis.x0 - stroke, y0: vis.y0 - stroke, x1: vis.x1 + stroke, y1: vis.y1 + stroke };
-    };
-    let moved = 0;
-    for (let it = 0; it < 250; it++) {
-      const box = new Map();
-      for (const b of leaves) {
-        const r = boxOf(b);
-        if (r) box.set(b.key, r);
-      }
-      let any = false;
-      for (let i = 0; i < leaves.length; i++) {
-        for (let j = i + 1; j < leaves.length; j++) {
-          const a = leaves[i];
-          const b = leaves[j];
-          const A = box.get(a.key);
-          const B = box.get(b.key);
-          if (!A || !B) continue;
-          const ox = Math.min(A.x1, B.x1) + gap - Math.max(A.x0, B.x0);
-          const oy = Math.min(A.y1, B.y1) + gap - Math.max(A.y0, B.y0);
-          if (ox <= 0 || oy <= 0) continue;
-          if (a.fixed && b.fixed) continue;
-          const sx = a.cx <= b.cx ? -1 : 1;
-          const sy = a.cy <= b.cy ? -1 : 1;
-          const px = ox < oy ? sx * ox : 0;
-          const py = ox < oy ? 0 : sy * oy;
-          const adx = a.fixed ? 0 : px / 2;
-          const ady = a.fixed ? 0 : py / 2;
-          const bdx = b.fixed ? 0 : -px / 2;
-          const bdy = b.fixed ? 0 : -py / 2;
-          if (a.fixed && !b.fixed) { this.shiftCell(b, -px, -py); B.x0 -= px; B.x1 -= px; B.y0 -= py; B.y1 -= py; }
-          else if (b.fixed && !a.fixed) { this.shiftCell(a, px, py); A.x0 += px; A.x1 += px; A.y0 += py; A.y1 += py; }
-          else {
-            this.shiftCell(a, adx, ady);
-            this.shiftCell(b, bdx, bdy);
-            A.x0 += adx; A.x1 += adx; A.y0 += ady; A.y1 += ady;
-            B.x0 += bdx; B.x1 += bdx; B.y0 += bdy; B.y1 += bdy;
-          }
-          moved = Math.max(moved, Math.abs(px), Math.abs(py));
-          any = true;
-        }
-      }
-      if (!any) break;
-    }
-    const left = this.countDrawnOverlaps(this.drawnFolderRects());
-    this._folderOverlap = left;
-    console.assert(left === 0, 'folder rects overlap', left);
-    return left > 0 ? Math.max(moved, left) : moved;
-  }
-
-  drawnFolderRects() {
-    return Object.values(this.cells || {}).map((cell) => {
-      const vis = this.folderVisualRect(cell);
-      if (!vis) return null;
-      return { ...cell, x0: vis.x0, y0: vis.y0, x1: vis.x1, y1: vis.y1, depth: cell.depth || 0 };
-    }).filter(Boolean);
-  }
-
-  countDrawnOverlaps(rects) {
-    const k = Math.max(this.view?.k || 1, 0.05);
-    const stroke = 0.5 / k;
-    const gap = 12 / k;
-    let n = 0;
-    for (let i = 0; i < rects.length; i++) {
-      for (let j = i + 1; j < rects.length; j++) {
-        const a = rects[i];
-        const b = rects[j];
-        const ax0 = a.x0 - stroke, ay0 = a.y0 - stroke, ax1 = a.x1 + stroke, ay1 = a.y1 + stroke;
-        const bx0 = b.x0 - stroke, by0 = b.y0 - stroke, bx1 = b.x1 + stroke, by1 = b.y1 + stroke;
-        const ox = Math.min(ax1, bx1) + gap - Math.max(ax0, bx0);
-        const oy = Math.min(ay1, by1) + gap - Math.max(ay0, by0);
-        if (ox > 0.25 && oy > 0.25) n += 1;
-      }
-    }
-    return n;
   }
 
   toWorld(px, py) { return { x: (px - this.view.x) / this.view.k, y: (py - this.view.y) / this.view.k }; }
@@ -1316,34 +1132,10 @@ export class CodeGraphEngine extends React.Component {
         }
         continue;
       }
-      if (n.gitChanged || n.gitStatus) {
-        const h = nodeSide(n) / 2 + slop;
-        if (Math.abs(p.x - n.x) <= h && Math.abs(p.y - n.y) <= h) {
-          const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
-          if (d < bd) { bd = d; best = n; }
-        }
-        continue;
-      }
       const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
       if (d < bd && d < (n.r + slop) ** 2) { bd = d; best = n; }
     }
     return best;
-  }
-
-  pickFolder(px, py) {
-    const p = this.toWorld(px, py);
-    const rects = this.rects?.length
-      ? this.rects
-      : [...(this.frames || []), ...Object.values(this.cells || {})];
-    let best = null;
-    let area = Infinity;
-    for (const r of rects) {
-      if (p.x < r.x0 || p.x > r.x1 || p.y < r.y0 || p.y > r.y1) continue;
-      const a = Math.abs((r.x1 - r.x0) * (r.y1 - r.y0));
-      if (a < area) { area = a; best = r; }
-    }
-    if (!best?.key) return null;
-    return this.cells?.[best.key] || (this.frames || []).find((f) => f.key === best.key) || null;
   }
 
   pickHop(px, py) {
@@ -1431,8 +1223,7 @@ export class CodeGraphEngine extends React.Component {
           this.hover = h;
           this.hoverHop = hop;
           this.resetLabelCycle(h?.id || (this.state.selId || null));
-          const hoverId = h?.id || null;
-          if (hoverId !== this.state.hoverId) this.setState({ hoverId });
+          this.props.onHover?.(h ? { id: h.id, label: h.label, path: h.id } : null);
           this.kick();
           cv.style.cursor = (h || hop) ? 'pointer' : 'grab';
         }
@@ -1473,7 +1264,6 @@ export class CodeGraphEngine extends React.Component {
       this.view.x = x - (x - this.view.x) * r;
       this.view.y = y - (y - this.view.y) * r;
       this.view.k = k;
-      this.noteZoom();
       this.kick();
     }, { passive: false });
   }
@@ -1518,12 +1308,9 @@ export class CodeGraphEngine extends React.Component {
 
   /** Screenshot hook: ready only after the layout has settled. Flow view sets the same attributes. */
   syncCaptureReady(ready) {
-    const owner = this.props.viewActive !== false;
-    const same = ready === this._captureReady && this._captureOwner === owner;
+    if (ready === this._captureReady && this._captureOwner === (this.props.viewActive !== false)) return;
     this._captureReady = ready;
-    if (ready && owner) this.noteLayoutFrame();
-    if (same) return;
-    this._captureOwner = owner;
+    this._captureOwner = this.props.viewActive !== false;
     const cv = this.canvasRef?.current;
     if (cv) cv.dataset.captureReady = ready ? '1' : '0';
     if (this.props.viewActive === false || typeof document === 'undefined') return;
@@ -1546,9 +1333,6 @@ export class CodeGraphEngine extends React.Component {
       return true;
     };
 
-    // Charge, link springs, and folder gravity. Same settings as ba11f31
-    // (and 848cd5f, where the cell-center pull was introduced). Charge is
-    // not capped by graph size: skipping it left large folders unsprung.
     for (let i = 0; i < ns.length; i++) {
       const a = ns[i];
       for (let j = i + 1; j < ns.length; j++) {
@@ -1608,148 +1392,6 @@ export class CodeGraphEngine extends React.Component {
       n.px = n.x; n.py = n.y;
     }
     return move;
-  }
-
-  // Folder boxes. Files keep the forces above and ride along when their box moves.
-  // Import attract is per cross-folder import. Center pull is gentle. Rectangles
-  // separate with a hard 12px gap and never overlap once the sim cools.
-  stepFolders(heat) {
-    const cells = this.cells;
-    if (!cells) return 0;
-    const frames = this.frames || [];
-    const bodies = [...frames, ...Object.values(cells)];
-    if (bodies.length < 2) return 0;
-    if (this._folderForces === false) return 0;
-    const FOLDER_IMPORT_ATTRACT = 1.6;
-    const FOLDER_CENTER = 0.003;
-    const FOLDER_DAMP = 0.62;
-    const FOLDER_SPEED = 40;
-    const leafWeight = new Map();
-    const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-    for (const l of (this.activeLinks || this.links)) {
-      if (!l?.s || !l?.t || l.s.off || l.t.off) continue;
-      const a = l.s.cellKey;
-      const b = l.t.cellKey;
-      if (!a || !b || a === b) continue;
-      const key = pairKey(a, b);
-      leafWeight.set(key, (leafWeight.get(key) || 0) + 1);
-    }
-    const leaves = Object.values(cells);
-    for (let i = 0; i < leaves.length; i++) {
-      for (let j = i + 1; j < leaves.length; j++) {
-        const a = leaves[i];
-        const b = leaves[j];
-        const count = leafWeight.get(pairKey(a.key, b.key)) || 0;
-        if (!count) continue;
-        const dx = b.cx - a.cx;
-        const dy = b.cy - a.cy;
-        const d = Math.sqrt(dx * dx + dy * dy) || 1;
-        const f = count * FOLDER_IMPORT_ATTRACT * heat;
-        const ux = (dx / d) * f;
-        const uy = (dy / d) * f;
-        if (!a.fixed) { a.vx += ux; a.vy += uy; }
-        if (!b.fixed) { b.vx -= ux; b.vy -= uy; }
-      }
-    }
-    const origin = this._folderOrigin || { x: (this.w || 0) / 2, y: (this.h || 0) / 2 };
-    for (const b of leaves) {
-      if (b.fixed) { b.vx = 0; b.vy = 0; continue; }
-      b.vx += (origin.x - b.cx) * FOLDER_CENTER * heat;
-      b.vy += (origin.y - b.cy) * FOLDER_CENTER * heat;
-      b.vx *= FOLDER_DAMP;
-      b.vy *= FOLDER_DAMP;
-      if (Math.abs(b.vx) < 0.02) b.vx = 0;
-      if (Math.abs(b.vy) < 0.02) b.vy = 0;
-    }
-    const before = new Map(leaves.map((b) => [b.key, { cx: b.cx, cy: b.cy }]));
-    for (const b of leaves) {
-      if (b.fixed) continue;
-      this.shiftCell(b, Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vx)), Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vy)));
-    }
-    const overlap = this.separateFolderGaps();
-    let move = overlap;
-    for (const b of leaves) {
-      const prev = before.get(b.key);
-      move = Math.max(move, Math.abs(b.cx - prev.cx), Math.abs(b.cy - prev.cy));
-    }
-    return move;
-  }
-
-  shiftCell(b, dx, dy) {
-    if (!b || (!dx && !dy)) return;
-    b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
-    b.cx += dx; b.cy += dy;
-    for (const n of (this.nodes || [])) {
-      if (n.cellKey !== b.key) continue;
-      n.x += dx; n.y += dy;
-    }
-  }
-
-  folderVisualRect(cell) {
-    const k = Math.max(this.view?.k || 1, 0.05);
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    let any = false;
-    let changed = 0;
-    for (const n of (this.nodes || [])) {
-      if (n.cellKey !== cell.key || n.off) continue;
-      any = true;
-      const square = !n.isEndpoint && (n.gitChanged || n.gitStatus);
-      if (square) changed += 1;
-      const hw = square ? nodeSide(n) / 2 : extents(n).hw;
-      const hh = square ? nodeSide(n) / 2 : extents(n).hh;
-      x0 = Math.min(x0, n.x - hw);
-      x1 = Math.max(x1, n.x + hw);
-      y0 = Math.min(y0, n.y - hh);
-      y1 = Math.max(y1, n.y + hh);
-      if (!square) continue;
-      if (k < 0.6 && changed > 1) continue;
-      const raw = String(n.name || n.label || '');
-      const name = raw.length > 28 ? raw.slice(0, 26) : raw;
-      const textW = Math.max(name.length, 4) * 6.6 + 18;
-      const half = (textW / 2) / k;
-      x0 = Math.min(x0, n.x - half);
-      x1 = Math.max(x1, n.x + half);
-      y0 = Math.min(y0, n.y - hh - (4 + 18) / k);
-    }
-    if (k < 0.6 && changed > 1) {
-      y0 -= (4 + 16) / k;
-    }
-    if (!any || !Number.isFinite(x0)) return null;
-    const pad = this.state.focusOn ? 10 : 16;
-    const screenPad = 6 / k;
-    const header = 22 / k;
-    const minW = 48 / k;
-    let left = x0 - pad - screenPad;
-    let right = x1 + pad + screenPad;
-    if (right - left < minW) {
-      const mid = (left + right) / 2;
-      left = mid - minW / 2;
-      right = mid + minW / 2;
-    }
-    return {
-      x0: left,
-      y0: y0 - header - screenPad,
-      x1: right,
-      y1: y1 + pad + screenPad,
-      cx: cell.cx,
-      cy: cell.cy,
-    };
-  }
-
-  shiftFolder(box, dx, dy) {
-    if (!box || (!dx && !dy)) return;
-    const bodies = [...(this.frames || []), ...Object.values(this.cells || {})];
-    const shift = (b) => {
-      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
-      b.cx += dx; b.cy += dy;
-      if (this.cells?.[b.key]) {
-        for (const n of (this.active || this.nodes || [])) {
-          if (n.cellKey === b.key) { n.x += dx; n.y += dy; }
-        }
-      }
-      for (const c of bodies) if (c.parentKey === b.key) shift(c);
-    };
-    shift(box);
   }
 
   // Folders mode gives every folder a fixed cell, laid out once and then held.
@@ -1868,54 +1510,6 @@ export class CodeGraphEngine extends React.Component {
     this.frames = frames;
   }
 
-  seedFolderAffinity() {
-    if (this._folderForces === false) return;
-    const cells = Object.values(this.cells || {});
-    if (cells.length < 2) return;
-    const weight = new Map();
-    const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-    for (const l of this.links || []) {
-      if (!l?.s || !l?.t) continue;
-      const a = l.s.cellKey;
-      const b = l.t.cellKey;
-      if (!a || !b || a === b) continue;
-      const key = pair(a, b);
-      weight.set(key, (weight.get(key) || 0) + 1);
-    }
-    const by = Object.fromEntries(cells.map((c) => [c.key, c]));
-    for (let iter = 0; iter < 70; iter++) {
-      for (const [key, count] of weight) {
-        const [ka, kb] = key.split('|');
-        const a = by[ka];
-        const b = by[kb];
-        if (!a || !b) continue;
-        const dx = b.cx - a.cx;
-        const dy = b.cy - a.cy;
-        const d = Math.hypot(dx, dy) || 1;
-        const step = Math.min(48, 10 + count * 4);
-        const ux = (dx / d) * step;
-        const uy = (dy / d) * step;
-        this.shiftCell(a, ux * 0.5, uy * 0.5);
-        this.shiftCell(b, -ux * 0.5, -uy * 0.5);
-      }
-      for (let i = 0; i < cells.length; i++) {
-        for (let j = i + 1; j < cells.length; j++) {
-          const a = cells[i];
-          const b = cells[j];
-          const ox = Math.min(a.x1, b.x1) + 28 - Math.max(a.x0, b.x0);
-          const oy = Math.min(a.y1, b.y1) + 28 - Math.max(a.y0, b.y0);
-          if (ox <= 0 || oy <= 0) continue;
-          const sx = a.cx <= b.cx ? -1 : 1;
-          const sy = a.cy <= b.cy ? -1 : 1;
-          const px = ox < oy ? sx * ox : 0;
-          const py = ox < oy ? 0 : sy * oy;
-          this.shiftCell(a, px / 2, py / 2);
-          this.shiftCell(b, -px / 2, -py / 2);
-        }
-      }
-    }
-  }
-
   // keep every node inside its folder's cell
   containCells(ns) {
     const cells = this.cells;
@@ -1944,35 +1538,20 @@ export class CodeGraphEngine extends React.Component {
     if (!this.cells) this.buildCells(this.active || this.nodes);
     const rects = [...(this.frames || []), ...Object.values(this.cells || {})];
     this.rects = rects;
-    const hoverFocus = this.hover || (this.state.selId ? this.byId[this.state.selId] : null);
-    const hotCells = new Set();
-    if (hoverFocus) {
-      const mark = (n) => { if (n?.cellKey) hotCells.add(n.cellKey); };
-      mark(hoverFocus);
-      for (const n of this.neighborsOf(hoverFocus)) mark(n);
-    }
-    const boxFade = (r) => {
-      if (!hoverFocus) return 1;
-      if (hotCells.has(r.key)) return 1;
-      for (const key of hotCells) if (key.startsWith(`${r.key}/`)) return 1;
-      return 0.22;
-    };
     ctx.lineWidth = 1 / k;
     for (const r of rects) {
       const w = r.x1 - r.x0, h = r.y1 - r.y0;
       const d = r.depth || 0;
       const nested = d > 0;
-      const fade = boxFade(r);
-      ctx.globalAlpha = fade * (nested ? Math.max(0.04, 0.07 - d * 0.015) : 0.035);
+      ctx.globalAlpha = nested ? Math.max(0.04, 0.07 - d * 0.015) : 0.035;
       ctx.fillStyle = r.color;
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.fill();
-      ctx.globalAlpha = fade * (nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5);
+      ctx.globalAlpha = nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5;
       ctx.strokeStyle = r.color;
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.stroke();
     }
     this._frameLabels = rects.map(r => ({
       text: r.label || r.key, color: r.color, nested: (r.depth || 0) > 0,
-      fade: boxFade(r),
       x: vx + r.x0 * k, y: vy + r.y0 * k, w: (r.x1 - r.x0) * k,
     }));
 
@@ -2166,10 +1745,9 @@ export class CodeGraphEngine extends React.Component {
       // With branch colors on, mute unchanged so folder greens never look like adds —
       // unless this neighbor was just revealed by hovering a changed file.
       // Focus mode does not use that dimming — opacity is hop distance only.
-      const neighborhood = !!(focus && on);
-      if (!focusMode && hlGit && !n.gitChanged && !peek && !neighborhood) alpha *= 0.28;
-      if (!focusMode && hlGit && n.gitStatus === 'D' && !neighborhood) alpha *= 0.85;
-      const folderFill = (!focusMode && hlGit && !n.gitChanged && !peek && !neighborhood) ? muteFolderColor(n.color) : n.color;
+      if (!focusMode && hlGit && !n.gitChanged && !peek) alpha *= 0.28;
+      if (!focusMode && hlGit && n.gitStatus === 'D') alpha *= 0.85;
+      const folderFill = (!focusMode && hlGit && !n.gitChanged && !peek) ? muteFolderColor(n.color) : n.color;
       if (focusMode) {
         ctx.globalAlpha = Math.min(0.55, alpha) * 0.7;
         ctx.fillStyle = '#9184d9';
@@ -2193,45 +1771,6 @@ export class CodeGraphEngine extends React.Component {
           : (peek && !n.gitChanged ? INK.text : null)
           || (q && match && q.length > 1 ? INK.text : null);
         drawSocket(ctx, n, k, alpha, emph, gitFill, showGit && n.gitStatus === 'D');
-      } else if (showGit && n.gitChanged) {
-        const side = nodeSide(n);
-        const h = side / 2;
-        const rx = side * 0.22;
-        const x0 = n.x - h, y0 = n.y - h;
-        const fr = fillFractions(n.gitAdds, n.gitDels, n.lines, n.gitStatus);
-        const ringOn = n === sel || n === labeled;
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.beginPath();
-        ctx.roundRect(x0, y0, side, side, rx);
-        ctx.clip();
-        ctx.fillStyle = INK.bg;
-        ctx.fillRect(x0, y0, side, side);
-        if (fr) {
-          const gH = side * (fr.g || 0);
-          const rH = fr.r ? Math.max(side * fr.r, n.gitDels ? 2.5 / k : 0) : 0;
-          if (gH) {
-            ctx.globalAlpha = alpha * 0.85;
-            ctx.fillStyle = GIT.add;
-            ctx.fillRect(x0, y0 + side - gH, side, gH);
-          }
-          if (rH) {
-            ctx.globalAlpha = alpha * 0.9;
-            ctx.fillStyle = GIT.del;
-            ctx.fillRect(x0, y0 + side - gH - rH, side, rH);
-          }
-        } else {
-          ctx.globalAlpha = alpha * 0.55;
-          ctx.fillStyle = folderFill;
-          ctx.fillRect(x0, y0, side, side);
-        }
-        ctx.restore();
-        ctx.beginPath();
-        ctx.roundRect(x0, y0, side, side, rx);
-        ctx.lineWidth = (ringOn ? 2.5 : 1.15) / k;
-        ctx.strokeStyle = ringOn ? INK.text : 'rgba(255,255,255,0.45)';
-        ctx.globalAlpha = ringOn ? 0.95 : Math.max(alpha, 0.85);
-        ctx.stroke();
       } else {
         ctx.globalAlpha = alpha;
         ctx.beginPath();
@@ -2256,6 +1795,7 @@ export class CodeGraphEngine extends React.Component {
         } else if (q && match && q.length > 1) {
           ctx.lineWidth = 1.5 / k; ctx.strokeStyle = INK.text; ctx.globalAlpha = 0.8; ctx.stroke();
         }
+        if (showGit && n.gitChanged) drawDiffBadge(ctx, n, k, alpha);
       }
       // One neighborhood title at a time (Tab / Shift+Tab cycles). Search hits still collide-cull.
       // Revealed neighbors of a changed file all get names while hovered.
@@ -2341,207 +1881,13 @@ export class CodeGraphEngine extends React.Component {
         ctx.font = `${L.nested ? 9 : 10}px Inter, ui-sans-serif, system-ui, sans-serif`;
         // drop the name rather than let it run over the neighbouring frame
         if (ctx.measureText(L.text).width > L.w + 8) continue;
-        ctx.globalAlpha = (L.fade == null ? 1 : L.fade) * (L.nested ? 0.72 : 0.95);
+        ctx.globalAlpha = L.nested ? 0.72 : 0.95;
         ctx.fillStyle = L.color;
         ctx.fillText(L.text, L.x + 1, L.y - 4);
       }
       ctx.restore();
     }
     this.positionHopCard();
-    this.positionTooltip();
-  }
-
-  noteLayoutFrame() {
-    const epoch = this.props.layoutEpoch;
-    // Report only after the sim has cooled. A single frame still has nodes in flight.
-    if (!epoch || !this._overlaySettled || !this._captureReady || !this.w || !this.h) return;
-    if (this.props.viewActive === false) return;
-    if (this._reportedEpoch === epoch) return;
-    this._reportedEpoch = epoch;
-    this.props.onLayoutFrame?.(epoch);
-  }
-
-  paintFolderLabels(folderFade) {
-    const ctx = this.ctx;
-    const labels = this._frameLabels || [];
-    if (!ctx || !labels.length) return [];
-    const boxes = [];
-    const names = labels.map((L) => L.text || '');
-    const partsOf = (text) => String(text || '').split('/').filter(Boolean);
-    const uniqueTail = (text) => {
-      const parts = partsOf(text);
-      if (parts.length < 2) return text;
-      for (let n = 1; n <= parts.length; n++) {
-        const tail = parts.slice(-n).join('/');
-        const same = names.filter((other) => partsOf(other).slice(-n).join('/') === tail).length;
-        if (same === 1) return tail;
-      }
-      return text;
-    };
-    ctx.save();
-    ctx.font = '400 17px Inter, ui-sans-serif, system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    const fits = (text, maxW) => ctx.measureText(text).width <= maxW;
-    const endClip = (text, maxW) => {
-      if (fits(text, maxW)) return text;
-      let s = text;
-      while (s.length > 1 && !fits(`${s}…`, maxW)) s = s.slice(0, -1);
-      return s ? `${s}…` : '…';
-    };
-    const choose = (full, maxW, used) => {
-      const parts = partsOf(full);
-      const last = parts[parts.length - 1] || full;
-      const parent = parts.length > 1 ? parts[parts.length - 2] : '';
-      const lastShared = names.filter((other) => partsOf(other).slice(-1)[0] === last).length > 1;
-      const opts = [];
-      const push = (s) => { if (s && !opts.includes(s)) opts.push(s); };
-      push(full);
-      push(uniqueTail(full));
-      if (lastShared && parent) {
-        push(`${parent[0]}/${last}`);
-        push(endClip(`${parent[0]}/${last}`, maxW));
-      }
-      if (!lastShared) push(last);
-      push(endClip(last, maxW));
-      push(endClip(full, maxW));
-      return opts.find((opt) => fits(opt, maxW) && !used.has(opt))
-        || opts.find((opt) => fits(opt, maxW))
-        || '…';
-    };
-    const planned = labels.map((L) => ({
-      L,
-      maxW: Math.max(8, (L.w || 0) - 10),
-    })).filter((item) => item.L.text);
-    const used = new Set();
-    for (const item of [...planned].sort((a, b) => b.maxW - a.maxW)) {
-      item.chosen = choose(item.L.text, item.maxW, used);
-      used.add(item.chosen);
-    }
-    for (const item of planned) {
-      const L = item.L;
-      const text = item.chosen;
-      const x = L.x + 5;
-      const y = L.y + 18;
-      ctx.globalAlpha = folderFade * 0.95;
-      ctx.fillStyle = L.color;
-      ctx.fillText(text, x, y);
-      const lw = ctx.measureText(text).width;
-      boxes.push({ x0: x - 2, y0: y - 18, x1: Math.min(L.x + L.w - 2, x + lw + 4), y1: y + 3 });
-    }
-    ctx.restore();
-    return boxes;
-  }
-
-  drawScreenLabels(queue, mono) {
-    const ctx = this.ctx;
-    if (!ctx || !queue?.length) return;
-    const ranked = [...queue].sort((a, b) => {
-      const rank = (item) => (item.hoverNode ? 0 : item.changed ? 1 : 2);
-      const d = rank(a) - rank(b);
-      if (d) return d;
-      return (b.n.gitAdds || 0) - (a.n.gitAdds || 0);
-    });
-    const placed = [...(this._folderLabelBoxes || [])];
-    const hits = (b) => placed.some((p) => b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0);
-    const k = this.view?.k || 1;
-    const skip = new Set();
-    if (k < 0.6) {
-      const byCell = new Map();
-      for (const item of queue) {
-        if (!item.changed || item.hoverNode) continue;
-        const key = item.n.cellKey || '';
-        const list = byCell.get(key) || [];
-        list.push(item);
-        byCell.set(key, list);
-      }
-      ctx.save();
-      ctx.font = `600 12px ${mono}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'alphabetic';
-      for (const list of byCell.values()) {
-        if (list.length < 2) continue;
-        for (const item of list) skip.add(item);
-        let sx = 0, top = Infinity;
-        for (const item of list) {
-          const p = this.worldToScreen(item.n.x, item.n.y);
-          sx += p.x;
-          const half = (item.n.isEndpoint ? (item.n.r || 6) : nodeSide(item.n) / 2) * k;
-          top = Math.min(top, p.y - half);
-        }
-        const text = `${list.length} changed`;
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = INK.bg;
-        ctx.strokeText(text, sx / list.length, top - 6);
-        ctx.fillStyle = '#e9e9ed';
-        ctx.fillText(text, sx / list.length, top - 6);
-      }
-      ctx.restore();
-    }
-    const drawOne = (item) => {
-      if (skip.has(item) && !item.hoverNode) return;
-      const n = item.n;
-      const sc = this.worldToScreen(n.x, n.y);
-      const square = item.changed && !n.isEndpoint;
-      const marker = square ? nodeSide(n) / 2 : (n.r || 6);
-      const half = marker * this.view.k;
-      const name = item.name.length > 28 ? `${item.name.slice(0, 26)}…` : item.name;
-      if (!name) return;
-      ctx.font = `600 11px ${mono}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'alphabetic';
-      ctx.lineJoin = 'round';
-      const nameW = ctx.measureText(name).width;
-      const bits = [];
-      if (item.changed && n.gitAdds) bits.push({ text: `+${n.gitAdds}`, color: GIT.add });
-      if (item.changed && n.gitDels) bits.push({ text: `${bits.length ? ' ' : ''}−${n.gitDels}`, color: GIT.del });
-      ctx.font = `11px ${mono}`;
-      const countW = bits.reduce((sum, bit) => sum + ctx.measureText(bit.text).width, 0);
-      const width = Math.max(nameW, countW);
-      const pad = 4;
-      const tail = bits.length ? 22 : 6;
-      const home = sc.y - half - 4 - tail;
-      const slots = [home, home - 4, home - 8];
-      let chosen = null;
-      let fallback = null;
-      for (const nameY of slots) {
-        const y0 = nameY - 12;
-        const y1 = nameY + tail;
-        const box = { x0: sc.x - width / 2 - pad, x1: sc.x + width / 2 + pad, y0, y1 };
-        if (!fallback) fallback = { nameY, box };
-        if (hits(box)) continue;
-        chosen = { nameY, box };
-        break;
-      }
-      if (!chosen) chosen = fallback;
-      if (!chosen) return;
-      const { nameY, box } = chosen;
-      placed.push(box);
-      ctx.font = `600 11px ${mono}`;
-      ctx.textAlign = 'center';
-      ctx.globalAlpha = item.on || item.changed || item.hoverNode ? 1 : 0.35;
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = INK.bg;
-      ctx.strokeText(name, sc.x, nameY);
-      ctx.fillStyle = item.changed ? '#e9e9ed' : '#b3b6c8';
-      ctx.fillText(name, sc.x, nameY);
-      if (!bits.length) return;
-      const countY = nameY + 13;
-      ctx.font = `11px ${mono}`;
-      let cursor = sc.x - countW / 2;
-      ctx.textAlign = 'left';
-      const joined = bits.map((bit) => bit.text).join('');
-      ctx.strokeStyle = INK.bg;
-      ctx.strokeText(joined, cursor, countY);
-      bits.forEach((bit) => {
-        ctx.fillStyle = bit.color;
-        ctx.fillText(bit.text, cursor, countY);
-        cursor += ctx.measureText(bit.text).width;
-      });
-    };
-    ctx.save();
-    for (const item of ranked) drawOne(item);
-    ctx.restore();
   }
 
   positionHopCard() {
@@ -2556,266 +1902,6 @@ export class CodeGraphEngine extends React.Component {
     const y = Math.min((this.h || 600) - 80, Math.max(8, sc.y + 16));
     el.style.left = `${x}px`;
     el.style.top = `${y}px`;
-  }
-
-  positionTooltip() {
-    const el = this.tipRef?.current;
-    if (!el) return;
-    const n = this.hover;
-    if (!n) {
-      el.style.visibility = 'hidden';
-      return;
-    }
-    const side = nodeSide(n) * this.view.k;
-    const sc = this.worldToScreen(n.x, n.y);
-    const w = el.offsetWidth || 280;
-    const h = el.offsetHeight || 88;
-    const obstacles = [];
-    const addBox = (node) => {
-      const p = this.worldToScreen(node.x, node.y);
-      const s = nodeSide(node) * this.view.k / 2 + 22;
-      obstacles.push({ x0: p.x - s, y0: p.y - s - 26, x1: p.x + s, y1: p.y + s + 18 });
-    };
-    addBox(n);
-    for (const other of this.neighborsOf(n)) if (other && other !== n) addBox(other);
-    for (const r of this.rects || []) {
-      const x0 = this.view.x + r.x0 * this.view.k;
-      const y0 = this.view.y + r.y0 * this.view.k;
-      const x1 = this.view.x + r.x1 * this.view.k;
-      obstacles.push({ x0, y0: y0 - 2, x1, y1: y0 + 22 });
-    }
-    const overlapArea = (x, y) => obstacles.reduce((sum, o) => {
-      const wOver = Math.min(x + w, o.x1) - Math.max(x, o.x0);
-      const hOver = Math.min(y + h, o.y1) - Math.max(y, o.y0);
-      return sum + (wOver > 0 && hOver > 0 ? wOver * hOver : 0);
-    }, 0);
-    const clamp = (x, y) => [
-      Math.max(8, Math.min((this.w || 0) - w - 8, x)),
-      Math.max(8, Math.min((this.h || 0) - h - 76, y)),
-    ];
-    const spots = [
-      [sc.x + side / 2 + 20, sc.y - h / 2],
-      [sc.x - side / 2 - w - 20, sc.y - h / 2],
-      [sc.x + side / 2 + 20, sc.y + side / 2 + 28],
-      [sc.x - side / 2 - w - 20, sc.y + side / 2 + 28],
-      [sc.x - w / 2, sc.y - side / 2 - h - 36],
-    ];
-    let best = clamp(spots[0][0], spots[0][1]);
-    let bestArea = Infinity;
-    for (const [x, y] of spots) {
-      const spot = clamp(x, y);
-      const area = overlapArea(spot[0], spot[1]);
-      if (area < bestArea) { best = spot; bestArea = area; }
-      if (area === 0) break;
-    }
-    const left = best[0];
-    const top = best[1];
-    el.style.left = `${left}px`;
-    el.style.top = `${top}px`;
-    el.style.visibility = 'visible';
-  }
-
-  noteZoom() {
-    if (this._dead) return;
-    const pct = Math.round((this.view?.k || 1) * 100);
-    if (this.state.zoomPct === pct) return;
-    this.setState({ zoomPct: pct });
-  }
-
-  zoomBy(factor) {
-    const cx = (this.w || 1) / 2;
-    const cy = (this.h || 1) / 2;
-    const k = Math.min(4, Math.max(0.15, this.view.k * factor));
-    const r = k / this.view.k;
-    this.view.x = cx - (cx - this.view.x) * r;
-    this.view.y = cy - (cy - this.view.y) * r;
-    this.view.k = k;
-    this.noteZoom();
-    this.kick(0.45);
-  }
-
-  enterDefaultFocus() {
-    this.setState({
-      focusOn: true,
-      onlyGit: false,
-      highlightGit: true,
-      focusSeedMode: 'changed',
-      focusHops: this.state.focusHopsTouched ? this.state.focusHops : 1,
-    }, () => {
-      this.applyFilter();
-      this.writeFocusUrl();
-      this.queueFit({ all: true });
-    });
-  }
-
-  setFilesMode(mode) {
-    this._viewModePinned = true;
-    if (mode === 'focus') {
-      const turnOn = () => { if (!this.state.focusOn) this.toggleFocus(); else this.queueFit({ all: true }); };
-      if (this.state.onlyGit) this.setState({ onlyGit: false }, () => { this.applyFilter(); turnOn(); });
-      else turnOn();
-      return;
-    }
-    const leaveFocus = (done) => {
-      if (!this.state.focusOn) { done(); return; }
-      this.restoreFocusPositions();
-      this.setState({ focusOn: false }, () => { this.writeFocusUrl(); done(); });
-    };
-    if (mode === 'changed') {
-      leaveFocus(() => this.setState({ onlyGit: true, highlightGit: true }, () => {
-        this.applyFilter();
-        const ns = (this.nodes || []).filter((n) => n.gitChanged && !n.off);
-        if (ns.length) this.fitNodes(ns, { pad: 72, maxK: 2.2 });
-        else this.queueFit({ all: true });
-      }));
-      return;
-    }
-    leaveFocus(() => this.setState({ onlyGit: false }, () => {
-      this.applyFilter();
-      this.queueFit({ all: true });
-    }));
-  }
-
-  toggleOnlyChangedImports() {
-    this.setState((st) => ({ onlyChangedImports: !st.onlyChangedImports }), () => this.applyFilter());
-  }
-
-  toggleTestsUnified() {
-    const hideTests = !this.state.hideTests;
-    this.patchFocus({ hideTests, focusHideTests: hideTests });
-  }
-
-  toggleApiHops() {
-    const on = !(this.state.showCalls && this.state.showHops !== false);
-    this.setState({ showCalls: on, showHops: on }, () => {
-      if (!on) this.selectHop(null);
-      this.applyFilter();
-    });
-  }
-
-  resetView() {
-    if (this.state.focusOn) this.restoreFocusPositions();
-    this._viewModePinned = false;
-    this._gitHighlightPinned = this.state.gitFileCount > 0 ? true : null;
-    const focusOn = !!(this.props.initialOnlyGit && this.state.gitFileCount > 0);
-    this.setState({
-      folderDepth: 2,
-      hideTests: true,
-      hideGenerated: true,
-      showCalls: true,
-      showHops: true,
-      highlightGit: this.state.gitFileCount > 0,
-      onlyGit: false,
-      onlyChangedImports: false,
-      focusOn,
-      focusSeedMode: 'changed',
-      focusSeeds: [],
-      focusHops: 1,
-      focusDir: 'both',
-      focusPins: [],
-      focusHideTests: true,
-      focusHopsTouched: false,
-      focusPick: null,
-      focusQuery: '',
-      query: '',
-    }, () => {
-      this.props.onQueryChange?.('');
-      this.cells = null;
-      this.frames = null;
-      this.applyFilter();
-      this.writeFocusUrl();
-      this.queueFit({ all: true });
-    });
-  }
-
-  copyViewLink() {
-    const url = typeof window !== 'undefined' ? window.location.href : '';
-    const done = () => {
-      this.setState({ focusCopied: 'Copied' });
-      clearTimeout(this._copyTimer);
-      this._copyTimer = setTimeout(() => {
-        if (!this._dead) this.setState({ focusCopied: '' });
-      }, 1400);
-    };
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).then(done).catch(done);
-    else done();
-  }
-
-  graphSummary() {
-    let adds = 0;
-    let dels = 0;
-    let imports = 0;
-    let risky = 0;
-    for (const n of this.nodes || []) {
-      if (!n.gitChanged) continue;
-      adds += n.gitAdds || 0;
-      dels += n.gitDels || 0;
-    }
-    for (const l of this.links || []) {
-      if (!l.s || !l.t) continue;
-      if ((!l.kind || l.kind === 'import') && (l.s.gitStatus === 'A' || l.t.gitStatus === 'A')) imports += 1;
-      const kind = hopKindOf(l);
-      if (kind && (kind.endsWith('write') || kind === 'job') && l.s.gitChanged) risky += 1;
-    }
-    const counts = this.state.gitCounts || {};
-    return {
-      kind: 'files',
-      files: (counts.A || 0) + (counts.M || 0) + (counts.D || 0),
-      adds, dels, imports, risky,
-    };
-  }
-
-  hoverTip() {
-    const n = this.state.hoverId ? this.byId?.[this.state.hoverId] : null;
-    if (!n) return null;
-    let imports = 0;
-    let importedBy = 0;
-    for (const l of this.links || []) {
-      if (l.kind && l.kind !== 'import') continue;
-      if (l.s === n) imports += 1;
-      if (l.t === n) importedBy += 1;
-    }
-    const slash = n.id.lastIndexOf('/');
-    return {
-      name: n.label || n.name,
-      adds: n.gitAdds || 0,
-      dels: n.gitDels || 0,
-      changed: !!n.gitChanged,
-      summary: fallbackSummary({
-        summary: n.gitSummary || n.summary || '',
-        adds: n.gitAdds || 0,
-        dels: n.gitDels || 0,
-      }),
-      path: slash > 0 ? n.id.slice(0, slash) : n.id,
-      lines: n.lines || 0,
-      imports,
-      importedBy,
-    };
-  }
-
-  statusLine() {
-    const total = (this.nodes || []).length;
-    const shown = (this.active || this.nodes || []).length;
-    const bits = [];
-    if (this.state.focusOn) {
-      const hops = this.state.focusHops;
-      const from = this.state.focusSeedMode === 'picked' ? 'picked files' : 'changed files';
-      bits.push('Focus', `${from} + ${hops} hop${hops === 1 ? '' : 's'}`);
-    } else if (this.state.onlyGit) bits.push('Changed only');
-    else bits.push('All files');
-    bits.push(`${shown} of ${total} files`);
-    if (this.state.hideTests) bits.push('tests hidden');
-    if (!this.state.hideGenerated) bits.push('generated shown');
-    bits.push('size = lines');
-    return bits.join(' · ');
-  }
-
-  publishApi() {
-    if (!this.props.onGraphApi || this._dead) return;
-    const api = this.renderVals();
-    if (api.sig === this._apiSig) return;
-    this._apiSig = api.sig;
-    this.props.onGraphApi(api);
   }
 
   focusGraph() {
@@ -3170,7 +2256,6 @@ export class CodeGraphEngine extends React.Component {
       legendRef: this.legendRef,
       repoName: this.state.repoName || 'codebase',
       statLine: this.state.stats || 'loading…',
-      captureBanner: this.props.captureBanner || '',
       query: this.state.query,
       sidebarOpen: this.props.sidebarOpen !== false,
       panelTab: this.state.panelTab || 'details',
@@ -3278,21 +2363,18 @@ export class CodeGraphEngine extends React.Component {
       focusSummary: this.state.focusSummary || this._focusView?.summary || '',
       focusShaPill: formatShaPill(this.props.gitInfo?.baseSha, this.props.gitInfo?.headSha),
       focusSeedChips: (() => {
-        const ids = (this.state.focusSeedMode === 'picked'
+        const ids = this.state.focusSeedMode === 'picked'
           ? this.state.focusSeeds
-          : (this.nodes || []).filter((n) => n.gitChanged && !(this.state.focusHideTests && isTestPath(n.id))).map((n) => n.id))
-          .filter((id) => shortDirLabel(id).trim());
+          : (this.nodes || []).filter((n) => n.gitChanged && !(this.state.focusHideTests && isTestPath(n.id))).map((n) => n.id);
         return ids.slice(0, 4).map((id) => ({
           id,
           label: shortDirLabel(id),
           removable: this.state.focusSeedMode === 'picked',
         }));
       })(),
-      focusSeedMore: Math.max(0, ((this.state.focusSeedMode === 'picked'
-        ? this.state.focusSeeds
-        : (this.nodes || []).filter((n) => n.gitChanged && !(this.state.focusHideTests && isTestPath(n.id))).map((n) => n.id))
-        .filter((id) => shortDirLabel(id).trim()).length) - 4),
-      emptyGraph: (this.nodes?.length || 0) > 0 && (this.active?.length || 0) === 0,
+      focusSeedMore: Math.max(0, (this.state.focusSeedMode === 'picked'
+        ? this.state.focusSeeds.length
+        : (this.nodes || []).filter((n) => n.gitChanged && !(this.state.focusHideTests && isTestPath(n.id))).length) - 4),
       focusPinChips: this.state.focusPins.map((id) => ({
         id,
         label: shortDirLabel(id),
@@ -3323,31 +2405,6 @@ export class CodeGraphEngine extends React.Component {
         else this.addFocusSeed(id);
       },
       copyFocusJson: () => this.copyFocusJson(),
-      hideTests: this.state.hideTests,
-      hideGenerated: this.state.hideGenerated,
-      onlyChangedImports: !!this.state.onlyChangedImports,
-      zoomLabel: `${this.state.zoomPct || Math.round((this.view?.k || 1) * 100)}%`,
-      statusLine: this.statusLine(),
-      graphSummary: this.graphSummary(),
-      hoverTip: this.hoverTip(),
-      setFilesMode: (mode) => this.setFilesMode(mode),
-      toggleOnlyChangedImports: () => this.toggleOnlyChangedImports(),
-      toggleTestsUnified: () => this.toggleTestsUnified(),
-      toggleApiHops: () => this.toggleApiHops(),
-      resetView: () => this.resetView(),
-      copyViewLink: () => this.copyViewLink(),
-      zoomBy: (factor) => this.zoomBy(factor),
-      tipRef: this.tipRef,
-      sig: [
-        this.state.focusOn, this.state.onlyGit, this.state.onlyChangedImports, this.state.focusHops,
-        this.state.focusDir, this.state.folderDepth, this.state.highlightGit, this.state.hideTests,
-        this.state.hideGenerated, this.state.showCalls, this.state.showHops, this.state.focusSeedMode,
-        (this.state.focusSeeds || []).join(','), (this.state.focusPins || []).join(','),
-        this.state.focusPick, this.state.focusQuery, this.state.focusCopied, this.state.zoomPct,
-        this.state.gitFileCount, this.state.gitSummary, this.state.repoName, this.state.hoverId,
-        this.state.branchInput, this.state.compareInput, this.state.query, this.state.stats,
-        this.props.branchError, this.props.comparePr,
-      ].join('|'),
       groups: gs ? gs.keys.map(k => ({
         id: k, label: gs.label(k), color: gs.colorOf(k), count: counts[k] || 0,
         bg: this.state.query === k ? 'var(--color-accent-800)' : 'transparent',

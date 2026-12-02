@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeGraphId } from '../client/src/focusView.js';
+import { normalizeGraphId } from '../client/src/adapters/graphIds.js';
 
 function git(cwd, args) {
   try {

@@ -19,7 +19,7 @@ import {
   resolveRev,
 } from '../tools/git-changes.mjs';
 import { parseGithubRemote, resolveCompareBase } from '../tools/pr-base.mjs';
-import { computeFocusView, decodeFocusQuery, normalizeFocusState } from '../client/src/focusView.js';
+import { computeFocusView, decodeFocusQuery, normalizeFocusState } from '../client/src/graph/focusView.js';
 import { buildFlowView } from '../tools/flow-model.mjs';
 import {
   checkoutBranch,

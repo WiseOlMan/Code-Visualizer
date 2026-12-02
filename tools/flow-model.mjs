@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { analyzeModules, normalizeBody } from './functions.mjs';
 import { applyMainMarks, deriveFlows, diffFunctions, explainFunction } from './flow.mjs';
-import { bodyDiffCounts } from '../client/src/diffMark.js';
+import { bodyDiffCounts } from '../client/src/chrome/diffMark.js';
 import { listRepoSources } from './extract-graph.mjs';
 
 function git(cwd, args) {

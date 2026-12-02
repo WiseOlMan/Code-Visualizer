@@ -1,20 +1,8 @@
-/** Diff-square geometry shared by the graph canvas and the flow cards.
- *  side = r × 1.6, and r tracks file length so the square's area reads as lines.
- *  Fill is 20% plus a square-root share of how much of the file changed.
- */
+/** Line-change fractions for flow cards. The graph does not use these sizes. */
 
 export const ADD = '#2EFF7A';
 export const DEL = '#FF4D5E';
 export const TEAL = '#6ec8d4';
-
-export function radiusFromLines(lines) {
-  const side = Math.min(84, 10 + 2.6 * Math.sqrt(Math.max(1, Number(lines) || 1)));
-  return side / 1.6;
-}
-
-export function sideFromRadius(r) {
-  return Math.max(14, (Number(r) || 8) * 1.6);
-}
 
 /**
  * Fractions of the square. Green = added, red = removed. A move is those two, not a third color.
