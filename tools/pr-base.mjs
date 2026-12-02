@@ -1,22 +1,25 @@
 /**
  * Compare-base for branch overlays.
  * Prefer a GitHub pull request's base ref (stacked PRs), else main/master/develop.
- * Lookup uses `gh` when it is installed, then the GitHub REST API. No token and
- * no matching PR both fall back to the default branch with a note — never throw.
+ * Lookup uses `gh` when it is installed, then the GitHub REST API. A resolved
+ * pull request diffs from merge-base(fresh base, HEAD). If that base cannot be
+ * fetched, the compare is refused instead of falling back to local main.
  */
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  commitExists,
   gitBranch,
   gitRemoteUrl,
   isGitRepo,
+  isSafeRev,
   resolveBaseBranch,
   resolveRev,
 } from './git-changes.mjs';
 
 const execFileAsync = promisify(execFile);
 
-const GH_FIELDS = ['number', 'baseRefName', 'headRefName', 'url', 'title', 'state'];
+const GH_FIELDS = ['number', 'baseRefName', 'baseRefOid', 'headRefName', 'url', 'title', 'state'];
 const lookupCache = new Map();
 const lookupInflight = new Map();
 
@@ -120,20 +123,45 @@ export function chooseCompareBase({
   }
 
   if (invalidPr) {
-    return fallback(
-      defaultBranch,
-      hasRev,
-      lookupNote || 'Paste a pull request number (#482) or a github.com pull URL.',
-    );
+    const why = lookupNote || 'Paste a pull request number (#482) or a github.com pull URL.';
+    return {
+      base: null,
+      baseLabel: null,
+      source: 'pr',
+      pr: null,
+      note: why,
+      baseWarning: `${why} Not comparing against local main.`,
+    };
   }
 
   const canLookup = !!(remote || (prSpec?.owner && prSpec?.repo));
   if (!canLookup) {
+    if (prSpec) {
+      const why = 'This repo has no GitHub remote, so the PR base couldn’t be resolved.';
+      return {
+        base: null,
+        baseLabel: null,
+        source: 'pr',
+        pr: null,
+        note: why,
+        baseWarning: `${why} Not comparing against local main.`,
+      };
+    }
     return fallback(
       defaultBranch,
       hasRev,
       'This repo has no GitHub remote, so the PR base couldn’t be resolved.',
     );
+  }
+  if (prSpec && lookupNote && !prRecord) {
+    return {
+      base: null,
+      baseLabel: null,
+      source: 'pr',
+      pr: null,
+      note: lookupNote,
+      baseWarning: `${lookupNote} Not comparing against local main.`,
+    };
   }
   if (lookupNote && !prRecord) return fallback(defaultBranch, hasRev, lookupNote);
   if (!prRecord?.baseRef || !prRecord.number) {
@@ -143,17 +171,31 @@ export function chooseCompareBase({
       : headBranch
         ? `No open pull request for ${headBranch}.`
         : 'No branch is checked out, so there is no pull request to look up.';
+    if (prSpec) {
+      return {
+        base: null,
+        baseLabel: null,
+        source: 'pr',
+        pr: null,
+        note: why,
+        baseWarning: `${why} Not comparing against local main.`,
+      };
+    }
     return fallback(defaultBranch, hasRev, why);
   }
 
   const label = shortBranch(prRecord.baseRef);
   const usable = hasRev(label) || hasRev(`origin/${label}`) || hasRev(prRecord.baseRef);
   if (!usable) {
-    return fallback(
-      defaultBranch,
-      hasRev,
-      `PR #${prRecord.number} bases on ${label}, which isn’t in this clone.`,
-    );
+    // Fetch may still bring the ref in. Do not substitute local main in the meantime.
+    return {
+      base: null,
+      baseLabel: label,
+      source: prSpec ? 'pr' : 'head',
+      pr: prPayload(prRecord, prSpec, remote, label),
+      note: `PR #${prRecord.number} bases on ${label}, which isn’t in this clone.`,
+      baseWarning: null,
+    };
   }
 
   const closed = prRecord.state && String(prRecord.state).toUpperCase() !== 'OPEN'
@@ -169,18 +211,28 @@ export function chooseCompareBase({
     base: label,
     baseLabel: label,
     source: prSpec ? 'pr' : 'head',
-    pr: {
-      number: prRecord.number,
-      url: prRecord.url || null,
-      baseRef: label,
-      headRef: prRecord.headRef ? shortBranch(prRecord.headRef) : null,
-      title: prRecord.title || null,
-      state: prRecord.state || null,
-      owner: prSpec?.owner || remote?.owner || null,
-      repo: prSpec?.repo || remote?.repo || null,
-    },
+    pr: prPayload(prRecord, prSpec, remote, label),
     note,
   };
+}
+
+function prPayload(prRecord, prSpec, remote, label) {
+  return {
+    number: prRecord.number,
+    url: prRecord.url || null,
+    baseRef: label,
+    baseSha: cleanSha(prRecord.baseSha),
+    headRef: prRecord.headRef ? shortBranch(prRecord.headRef) : null,
+    title: prRecord.title || null,
+    state: prRecord.state || null,
+    owner: prSpec?.owner || remote?.owner || null,
+    repo: prSpec?.repo || remote?.repo || null,
+  };
+}
+
+function cleanSha(value) {
+  const sha = String(value || '').trim().toLowerCase();
+  return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
 }
 
 function normalizeGh(row) {
@@ -190,6 +242,7 @@ function normalizeGh(row) {
   return {
     number,
     baseRef: String(row.baseRefName),
+    baseSha: cleanSha(row.baseRefOid),
     headRef: row.headRefName ? String(row.headRefName) : null,
     url: row.url || null,
     title: row.title || null,
@@ -204,6 +257,7 @@ function normalizeApi(row) {
   return {
     number,
     baseRef: String(row.base.ref),
+    baseSha: cleanSha(row.base.sha),
     headRef: row.head?.ref ? String(row.head.ref) : null,
     url: row.html_url || null,
     title: row.title || null,
@@ -363,15 +417,127 @@ async function cachedLookup(key, fn) {
   return pending;
 }
 
+const fetchCache = new Map();
+
+function revParse(cwd, rev) {
+  if (!rev || !isSafeRev(rev)) return null;
+  try {
+    const out = execFileSync('git', ['-C', cwd, 'rev-parse', '--verify', '--end-of-options', rev], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim().toLowerCase();
+    return /^[0-9a-f]{40}$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The commit a PR diff must start from: GitHub's base SHA when this clone has
+ * it, otherwise the freshly fetched base ref. A local branch tip is not enough
+ * — it is often behind the PR's real base.
+ * @returns {Promise<{ ok: boolean, sha: string|null, error?: string }>}
+ */
+export async function ensureBaseCommit(cwd, { ref, sha } = {}) {
+  const wanted = cleanSha(sha);
+  if (wanted && commitExists(cwd, wanted)) return { ok: true, sha: revParse(cwd, wanted) || wanted };
+  const label = shortBranch(ref);
+  if (!label || !isSafeRev(label)) return { ok: false, sha: null, error: 'invalid ref' };
+  const key = `${cwd}|${label}|${wanted || ''}`;
+  const hit = fetchCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.value;
+  let value;
+  try {
+    execFileSync('git', [
+      '-C', cwd, 'fetch', '--no-tags', 'origin', `${label}:refs/remotes/origin/${label}`,
+    ], {
+      timeout: 25_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1' },
+    });
+    if (wanted && commitExists(cwd, wanted)) {
+      value = { ok: true, sha: revParse(cwd, wanted) || wanted };
+    } else {
+      const tip = revParse(cwd, `refs/remotes/origin/${label}`);
+      value = tip
+        ? { ok: true, sha: tip }
+        : { ok: false, sha: null, error: 'fetch produced no commit' };
+    }
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || 'fetch failed').trim().split('\n').pop();
+    if (wanted && commitExists(cwd, wanted)) value = { ok: true, sha: revParse(cwd, wanted) || wanted };
+    else value = { ok: false, sha: null, error: msg || 'fetch failed' };
+  }
+  const ttl = value.ok ? 60_000 : 20_000;
+  fetchCache.set(key, { exp: Date.now() + ttl, value });
+  return value;
+}
+
+/** After the base ref is chosen, pin the diff to a fetched commit. Never keep a stale local main for a PR. */
+async function attachFreshBase(cwd, choice) {
+  const ref = choice?.pr?.baseRef || (choice?.source === 'explicit' ? choice.baseLabel : null);
+  if (!ref) return choice;
+  const ensured = await ensureBaseCommit(cwd, { ref, sha: choice?.pr?.baseSha || null });
+  if (ensured.ok && ensured.sha) {
+    const label = choice.baseLabel || shortBranch(ref);
+    let note = choice.note;
+    if (choice.pr && (!choice.base || /isn’t in this clone/.test(note || ''))) {
+      const closed = choice.pr.state && String(choice.pr.state).toUpperCase() !== 'OPEN'
+        ? ` (${String(choice.pr.state).toLowerCase()})`
+        : '';
+      note = choice.source === 'head'
+        ? `Auto from GitHub · PR #${choice.pr.number} bases on ${label}.`
+        : `From PR #${choice.pr.number}${closed} · base ${label}.`;
+    }
+    return {
+      ...choice,
+      base: label,
+      baseLabel: label,
+      baseSha: ensured.sha,
+      baseWarning: null,
+      note,
+    };
+  }
+  if (choice?.pr || choice?.source === 'pr' || choice?.source === 'head') {
+    const label = shortBranch(ref);
+    const n = choice?.pr?.number;
+    const warning = n
+      ? `Couldn’t fetch ${label} for PR #${n}. Not comparing against local main.`
+      : `Couldn’t fetch ${label}. Not comparing against local main.`;
+    return {
+      ...choice,
+      base: null,
+      baseSha: null,
+      baseWarning: warning,
+      note: warning,
+    };
+  }
+  return choice;
+}
+
 /**
  * @param {string} cwd package root
  * @param {{ base?: string, pr?: string }} [hints]
- * @returns {Promise<{ base: string|null, baseLabel: string|null, source: string, pr: object|null, note: string|null }>}
+ * @returns {Promise<{ base: string|null, baseLabel: string|null, baseSha?: string|null, source: string, pr: object|null, note: string|null, baseWarning?: string|null }>}
  */
 export async function resolveCompareBase(cwd, hints = {}) {
   try {
     return await resolveCompareBaseInner(cwd, hints);
   } catch {
+    const asked = !!(hints && String(hints.pr || '').trim());
+    if (asked) {
+      const warning = 'The PR base couldn’t be resolved. Not comparing against local main.';
+      return {
+        base: null,
+        baseLabel: null,
+        baseSha: null,
+        source: 'pr',
+        pr: null,
+        note: warning,
+        baseWarning: warning,
+      };
+    }
     const defaultBranch = cwd && isGitRepo(cwd) ? resolveBaseBranch(cwd) : null;
     const label = defaultBranch ? shortBranch(defaultBranch) : null;
     return {
@@ -412,13 +578,13 @@ async function resolveCompareBaseInner(cwd, hints) {
   }
 
   if (base && !pr) {
-    return chooseCompareBase({
+    return attachFreshBase(cwd, chooseCompareBase({
       explicitBase: base,
       remote,
       headBranch,
       defaultBranch,
       hasRev,
-    });
+    }));
   }
 
   const lookupRemote = (prSpec?.owner && prSpec?.repo)
@@ -442,7 +608,7 @@ async function resolveCompareBaseInner(cwd, hints) {
     lookupNote = found.note;
   }
 
-  return chooseCompareBase({
+  return attachFreshBase(cwd, chooseCompareBase({
     prSpec,
     invalidPr,
     remote,
@@ -451,5 +617,5 @@ async function resolveCompareBaseInner(cwd, hints) {
     lookupNote,
     defaultBranch,
     hasRev,
-  });
+  }));
 }

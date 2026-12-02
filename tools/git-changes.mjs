@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeGraphId } from '../client/src/focusView.js';
+import { normalizeGraphId } from '../client/src/adapters/graphIds.js';
 
 function git(cwd, args) {
   try {
@@ -62,6 +62,28 @@ export function resolveRev(cwd, name) {
     if (isSafeRev(remote) && revExists(cwd, remote)) return remote;
   }
   return null;
+}
+
+/** True when `sha` is a commit object in this clone. Branch names are rejected. */
+export function commitExists(cwd, sha) {
+  const s = String(sha || '');
+  if (!/^[0-9a-f]{7,40}$/i.test(s)) return false;
+  try {
+    execFileSync('git', ['-C', cwd, 'cat-file', '-e', `${s}^{commit}`], {
+      stdio: 'ignore',
+      timeout: 10_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Merge base of `tip` and HEAD. Null when the histories do not meet. */
+export function mergeBaseCommit(cwd, tip, head = 'HEAD') {
+  if (!tip || !isSafeRev(tip)) return null;
+  const out = git(cwd, ['merge-base', tip, head]);
+  return out && /^[0-9a-f]{40}$/i.test(out) ? out : null;
 }
 
 function shortBase(name) {
@@ -154,12 +176,10 @@ function parseNumstat(text) {
   return map;
 }
 
-function diffNumstat(cwd, base) {
-  const rev = resolveRev(cwd, base);
-  if (!rev) return new Map();
-  const ranged = git(cwd, ['diff', '--numstat', '--no-renames', `${rev}...HEAD`]);
-  if (ranged != null) return parseNumstat(ranged);
-  return parseNumstat(git(cwd, ['diff', '--numstat', '--no-renames', rev, 'HEAD']) || '');
+function diffNumstatFrom(cwd, from) {
+  if (!from) return new Map();
+  // Two-dot from the merge-base equals a three-dot diff against the base tip.
+  return parseNumstat(git(cwd, ['diff', '--numstat', '--no-renames', from, 'HEAD']) || '');
 }
 
 function countLines(abs) {
@@ -236,14 +256,12 @@ function changeSummary(headSrc, baseSrc) {
   return clip(text);
 }
 
-function diffAgainstBase(cwd, base) {
-  const rev = resolveRev(cwd, base);
-  if (!rev) return [];
-  // Three-dot: changes on this branch since merge-base with base.
-  const ranged = git(cwd, ['diff', '--name-status', '--no-renames', `${rev}...HEAD`]);
-  if (ranged != null) return parseNameStatus(ranged);
-  const two = git(cwd, ['diff', '--name-status', '--no-renames', rev, 'HEAD']);
-  return parseNameStatus(two || '');
+function diffAgainstCommit(cwd, from) {
+  if (!from) return [];
+  // `from` is merge-base(base tip, HEAD). Diffing that commit to HEAD is the
+  // three-dot change set, including when the named base ref is stale.
+  const text = git(cwd, ['diff', '--name-status', '--no-renames', from, 'HEAD']);
+  return parseNameStatus(text || '');
 }
 
 function uncommitted(cwd) {
@@ -298,12 +316,20 @@ export function collectGitChanges(packages, opts = {}) {
     const cwd = top;
     const branch = gitBranch(cwd);
     const head = gitHead(cwd);
-    const requested = opts.base || resolveBaseBranch(cwd);
-    const rev = resolveRev(cwd, requested);
-    // Show the branch name (`feat/auth-layer`), even when the rev used is origin/…
-    const base = shortBase(rev || requested);
-    const baseSha = rev ? git(cwd, ['rev-parse', '--verify', '--end-of-options', rev]) : null;
-    const committed = rev && branch && base !== branch ? diffAgainstBase(cwd, requested) : [];
+    const requested = opts.noDefault ? (opts.base || null) : (opts.base || resolveBaseBranch(cwd));
+    const named = requested ? resolveRev(cwd, requested) : null;
+    // A caller-supplied commit (fresh PR base SHA) wins over the local branch tip.
+    const tip = (opts.baseSha && commitExists(cwd, opts.baseSha)) ? opts.baseSha : named;
+    const from = tip ? mergeBaseCommit(cwd, tip, 'HEAD') : null;
+    // Show the branch name (`feat/auth-layer`), even when the rev used is a sha.
+    const base = shortBase(requested || named);
+    // The pill and Flow blobs use the merge-base: the commit the diff starts at.
+    const baseSha = from;
+    const baseTipSha = tip && /^[0-9a-f]{40}$/i.test(tip) ? tip : (tip ? git(cwd, ['rev-parse', '--verify', '--end-of-options', tip]) : null);
+    const baseError = tip && !from
+      ? `No merge-base between ${base || 'the compare base'} and HEAD. Not comparing against a stale base.`
+      : null;
+    const committed = from && branch && base !== branch ? diffAgainstCommit(cwd, from) : [];
     // Always include uncommitted so WIP shows even on main
     const dirty = uncommitted(cwd);
     const byPath = new Map();
@@ -330,7 +356,7 @@ export function collectGitChanges(packages, opts = {}) {
         prefix,
       });
     }
-    const committedStat = diffNumstat(cwd, requested);
+    const committedStat = diffNumstatFrom(cwd, from);
     const dirtyStat = parseNumstat(git(cwd, ['diff', '--numstat', '--no-renames', 'HEAD']) || '');
     for (const file of byPath.values()) {
       const committed = committedStat.get(file.path) || committedStat.get(file.graphId) || { additions: 0, deletions: 0 };
@@ -341,7 +367,7 @@ export function collectGitChanges(packages, opts = {}) {
       let headSrc = readFile(abs);
       const deleted = file.status === 'D';
       const added = file.status === 'A' || file.status === '?';
-      const baseSrc = rev && !added ? (git(cwd, ['show', `${rev}:${file.path}`]) || '') : '';
+      const baseSrc = from && !added ? (git(cwd, ['show', `${from}:${file.path}`]) || '') : '';
       if (deleted) headSrc = '';
       const lines = (deleted ? baseSrc : headSrc) ? (deleted ? baseSrc : headSrc).split('\n').length : 0;
       if (!additions && !deletions && added) additions = lines;
@@ -360,6 +386,8 @@ export function collectGitChanges(packages, opts = {}) {
       head,
       base,
       baseSha,
+      baseTipSha: baseTipSha || null,
+      baseError,
       files: [...byPath.values()],
     });
   }
@@ -443,9 +471,14 @@ function fileTracked(cwd, relPath) {
  */
 export function fileDiff(cwd, relPath, opts = {}) {
   if (!cwd || !relPath || !isGitRepo(cwd)) return null;
-  const requested = opts.base || resolveBaseBranch(cwd);
-  const rev = resolveRev(cwd, requested) || resolveRev(cwd, resolveBaseBranch(cwd));
-  const base = shortBase(rev);
+  const requested = opts.noDefault ? (opts.base || null) : (opts.base || resolveBaseBranch(cwd));
+  const named = requested ? resolveRev(cwd, requested) : null;
+  const tip = (opts.baseSha && commitExists(cwd, opts.baseSha))
+    ? opts.baseSha
+    : (named || (!opts.noDefault ? resolveRev(cwd, resolveBaseBranch(cwd)) : null));
+  const from = tip ? mergeBaseCommit(cwd, tip, 'HEAD') : null;
+  const rev = from;
+  const base = shortBase(requested || named);
   const abs = path.join(cwd, relPath);
   const exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
   const tracked = fileTracked(cwd, relPath);

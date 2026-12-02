@@ -1,5 +1,5 @@
 import React from 'react';
-import { CodeGraphEngine } from './codeGraphLogic.js';
+import { Graph, graphEngineProps } from '../graph/Graph.jsx';
 import { ExplorerChrome } from './ExplorerChrome.jsx';
 import './explorer.css';
 
@@ -244,10 +244,16 @@ function FocusSearch({ v, placeholder }) {
   );
 }
 
-export class CodeExplorer extends CodeGraphEngine {
+export class CodeExplorer extends React.Component {
+  state = { api: null };
+
+  setApi = (api) => {
+    this.setState({ api });
+  };
+
   render() {
-    const v = this.renderVals();
-    const sel = v.sel;
+    const v = this.state.api;
+    const sel = v?.sel;
 
     return (
       <div className={`ex-root${sel ? ' sheet-open' : ''}`}>
@@ -256,31 +262,35 @@ export class CodeExplorer extends CodeGraphEngine {
             view="graph"
             onView={this.props.onView}
             git={this.props.gitInfo}
-            repo={v.repoName}
-            status={v.statusLine}
-            summary={v.graphSummary}
-            zoom={v.zoomLabel}
-            onZoomIn={() => this.zoomBy(1.15)}
-            onZoomOut={() => this.zoomBy(1 / 1.15)}
+            repo={v?.repoName}
+            status={v?.statusLine}
+            summary={v?.graphSummary}
+            zoom={v?.zoomLabel}
+            onZoomIn={() => this.graph?.zoomBy(1.15)}
+            onZoomOut={() => this.graph?.zoomBy(1 / 1.15)}
             api={v}
             menu={this.props.menu}
             sheetOpen={!!sel}
           />
         )}
         <div className="ex-stage">
-          <canvas ref={v.canvasRef} />
-          {v.emptyGraph && !v.captureBanner && (
+          <Graph
+            ref={(node) => { this.graph = node; }}
+            {...graphEngineProps(this.props)}
+            onApi={this.setApi}
+          />
+          {v?.emptyGraph && !v?.captureBanner && (
             <div className="ex-empty" role="status">
               <p>No files match these filters.</p>
               <button type="button" onClick={v.resetView}>Reset filters</button>
             </div>
           )}
-          {v.captureBanner && (
+          {v?.captureBanner && (
             <div role="status" data-capture-banner className="ex-capture-banner">
               {v.captureBanner}
             </div>
           )}
-          {v.hoverTip && (
+          {v?.hoverTip && (
             <div ref={v.tipRef} className="ex-tip">
               <div className="t">
                 {v.hoverTip.changed && (
@@ -298,7 +308,7 @@ export class CodeExplorer extends CodeGraphEngine {
               </div>
             </div>
           )}
-          {v.hopCard && (
+          {v?.hopCard && (
             <div
               ref={v.hopCardRef}
               style={{

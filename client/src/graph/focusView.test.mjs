@@ -8,12 +8,10 @@ import {
   focusStateJson,
   formatShaPill,
   hopOpacity,
-  createNodeIdIndex,
   isTestPath,
-  normalizeGraphId,
-  resolveChangedNodeId,
   shortDirLabel,
 } from './focusView.js';
+import { createNodeIdIndex, normalizeGraphId, resolveChangedNodeId } from '../adapters/graphIds.js';
 
 const link = (source, target) => ({ source, target });
 
