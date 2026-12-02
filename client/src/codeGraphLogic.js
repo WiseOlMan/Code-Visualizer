@@ -12,7 +12,7 @@ import {
   resolveChangedNodeId,
   shortDirLabel,
 } from './focusView.js';
-import { radiusFromLines, sideFromRadius, fillFractions, fallbackSummary, TEAL } from './diffMark.js';
+import { radiusFromLines, sideFromRadius, fillFractions, fallbackSummary } from './diffMark.js';
 
 
 const asset = (_id, fallback) => fallback;
@@ -71,71 +71,14 @@ function hopKeyOf(l) {
 function nodeSide(n) {
   return sideFromRadius(n?.r);
 }
-/** Point where a curve meets the square, coming from (fx, fy). */
-function squarePort(n, fx, fy) {
-  const h = nodeSide(n) / 2 + 1.5;
-  const dx = fx - n.x;
-  const dy = fy - n.y;
-  const scale = Math.max(Math.abs(dx) / h, Math.abs(dy) / h) || 1;
-  return { x: n.x + dx / scale, y: n.y + dy / scale };
-}
-function circlePort(n, fx, fy) {
-  const dx = fx - n.x;
-  const dy = fy - n.y;
-  const d = Math.sqrt(dx * dx + dy * dy) || 1;
-  const rad = (n.r || 6) + 2;
-  return { x: n.x + (dx / d) * rad, y: n.y + (dy / d) * rad };
-}
-function nodePort(n, fx, fy) {
-  if (!n) return { x: fx, y: fy };
-  if (n.isEndpoint) return socketPort(n, fx, fy);
-  if (n.gitChanged || n.gitStatus) return squarePort(n, fx, fy);
-  return circlePort(n, fx, fy);
-}
-function portAtAngle(n, ang) {
-  if (!n) return { x: 0, y: 0 };
-  const dx = Math.cos(ang);
-  const dy = Math.sin(ang);
-  if (n.isEndpoint) return socketPort(n, n.x + dx, n.y + dy);
-  if (n.gitChanged || n.gitStatus) {
-    const h = nodeSide(n) / 2 + 1.5;
-    const scale = Math.max(Math.abs(dx), Math.abs(dy)) || 1;
-    return { x: n.x + (dx / scale) * h, y: n.y + (dy / scale) * h };
-  }
-  const rad = (n.r || 6) + 2;
-  return { x: n.x + dx * rad, y: n.y + dy * rad };
-}
-function linkCurve(l, endAngle) {
-  const start = nodePort(l.s, l.t.x, l.t.y);
-  const end = Number.isFinite(endAngle) ? portAtAngle(l.t, endAngle) : nodePort(l.t, l.s.x, l.s.y);
-  const dx = end.x - start.x, dy = end.y - start.y;
-  const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-  const px = -dy / dist, py = dx / dist;
-  const bow = Math.max(16, dist * 0.18);
-  let ox, oy;
-  if (Number.isFinite(endAngle)) { ox = Math.cos(endAngle); oy = Math.sin(endAngle); }
-  else {
-    const nd = Math.hypot(end.x - l.t.x, end.y - l.t.y) || 1;
-    ox = (end.x - l.t.x) / nd; oy = (end.y - l.t.y) / nd;
-  }
-  const c1 = { x: start.x + (dx / dist) * dist * 0.35 + px * bow, y: start.y + (dy / dist) * dist * 0.35 + py * bow };
-  const reach = Math.min(22, Math.max(8, dist * 0.2));
-  const c2 = { x: end.x + ox * reach, y: end.y + oy * reach };
+function linkCurve(l) {
+  const end = l.t.isEndpoint ? socketPort(l.t, l.s.x, l.s.y) : { x: l.t.x, y: l.t.y };
+  const start = l.s.isEndpoint ? socketPort(l.s, l.t.x, l.t.y) : { x: l.s.x, y: l.s.y };
   const mx = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
-  return { start, end, c1, c2, cx: mx - dy * 0.08, cy: my + dx * 0.08 };
-}
-function arrowHead(ctx, tip, ang, k) {
-  const len = 8 / Math.max(k, 0.05);
-  const half = 3.3 / Math.max(k, 0.05);
-  const ux = Math.cos(ang), uy = Math.sin(ang);
-  const px = -uy, py = ux;
-  const bx = tip.x - ux * len, by = tip.y - uy * len;
-  ctx.beginPath();
-  ctx.moveTo(tip.x, tip.y);
-  ctx.lineTo(bx + px * half, by + py * half);
-  ctx.quadraticCurveTo(tip.x - ux * len * 0.38, tip.y - uy * len * 0.38, bx - px * half, by - py * half);
-  ctx.closePath();
-  ctx.fill();
+  const dx = end.x - start.x, dy = end.y - start.y;
+  const typed = hopKindOf(l);
+  const bow = typed ? 0.045 : 0.09;
+  return { start, end, cx: mx - dy * bow, cy: my + dx * bow };
 }
 function bezierAt(start, c, end, t) {
   const u = 1 - t;
@@ -144,22 +87,14 @@ function bezierAt(start, c, end, t) {
     y: u * u * start.y + 2 * u * t * c.y + t * t * end.y,
   };
 }
-function distToCurve(p, start, c, end, c2) {
+function distToCurve(p, start, c, end) {
   let best = 1e9;
-  for (let i = 0; i <= 24; i++) {
-    const t = i / 24;
-    const q = c2 ? cubicAt(start, c, c2, end, t) : bezierAt(start, c, end, t);
+  for (let i = 0; i <= 20; i++) {
+    const q = bezierAt(start, c, end, i / 20);
     const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
     if (d < best) best = d;
   }
   return Math.sqrt(best);
-}
-function cubicAt(p0, p1, p2, p3, t) {
-  const u = 1 - t;
-  return {
-    x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
-    y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
-  };
 }
 
 function normGitStatus(status) {
@@ -181,8 +116,8 @@ function muteFolderColor(c) {
 // Nothing here is repo-specific — drop any codebase in and the palette
 // reorganises around whatever top-level structure it actually has.
 const MAX_GROUPS = 11;
-// Gold, periwinkle, teal, lilac — warm salmon/pink reads as "removed", so it stays out.
-const GROUP_COLORS = ['#c99d4e', '#8aa1ea', '#43b4d4', '#a498e5', '#36baba', '#74a7e8', '#5eade2', '#35b9c0', '#b7a36a', '#7d8ec4', '#6aa8b8'];
+// Hues deliberately skip ~120–160 (lime/green) reserved for git adds/edits.
+const GROUP_HUES = [220, 255, 290, 325, 15, 40, 55, 195, 245, 340, 75];
 function deriveGroups(ids) {
   const count = {};
   const keyOf = id => {
@@ -201,7 +136,8 @@ function deriveGroups(ids) {
   const prefixes = ranked.sort((a, b) => b.length - a.length);
   const colors = {};
   ranked.forEach((k, i) => {
-    colors[k] = GROUP_COLORS[i % GROUP_COLORS.length];
+    const h = GROUP_HUES[i % GROUP_HUES.length];
+    colors[k] = `oklch(0.72 0.11 ${h})`;
   });
   const label = k => k.split('/').pop();
   return {
@@ -1245,34 +1181,24 @@ export class CodeGraphEngine extends React.Component {
   }
 
   fit() {
-    const ns = this.active?.length ? this.active : (this.nodes?.length && !this.state.onlyGit ? this.nodes : null);
-    if (!ns?.length || !this.w) return;
-    if (!this.cells) this.buildCells(ns);
-    const padL = 48, padT = 64, padR = 48, padB = 108;
-    const availW = Math.max(80, this.w - padL - padR), availH = Math.max(80, this.h - padT - padB);
-    for (let pass = 0; pass < 4; pass++) {
-      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      const boxes = Object.values(this.cells || {}).map((cell) => this.folderVisualRect(cell)).filter(Boolean);
-      const bounds = boxes.length ? boxes : null;
-      if (bounds) {
-        for (const r of bounds) {
-          x0 = Math.min(x0, r.x0); x1 = Math.max(x1, r.x1);
-          y0 = Math.min(y0, r.y0); y1 = Math.max(y1, r.y1);
-        }
-      } else {
-        for (const n of ns) {
-          const e = extents(n);
-          x0 = Math.min(x0, n.x - e.hw); x1 = Math.max(x1, n.x + e.hw);
-          y0 = Math.min(y0, n.y - e.hh); y1 = Math.max(y1, n.y + e.hh);
-        }
-      }
-      const k = Math.min(3.4, Math.max(0.2, Math.min(availW / (x1 - x0 || 1), availH / (y1 - y0 || 1))));
-      this.view.k = k;
-      this.view.x = padL + (availW - (x1 - x0) * k) / 2 - x0 * k;
-      this.view.y = padT + (availH - (y1 - y0) * k) / 2 - y0 * k;
-      if (this._folderForces === false) break;
-      if (this.separateFolderGaps() < 0.5) break;
+    const ns = this.active || this.nodes;
+    if (!ns.length || !this.w) return;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of ns) {
+      const e = extents(n);
+      x0 = Math.min(x0, n.x - e.hw); x1 = Math.max(x1, n.x + e.hw);
+      y0 = Math.min(y0, n.y - e.hh); y1 = Math.max(y1, n.y + e.hh);
     }
+    if (this.cells) for (const r of [...(this.frames || []), ...Object.values(this.cells)]) {
+      x0 = Math.min(x0, r.x0); x1 = Math.max(x1, r.x1);
+      y0 = Math.min(y0, r.y0); y1 = Math.max(y1, r.y1);
+    }
+    const padL = 48, padT = 36, padR = 48, padB = 72;
+    const availW = Math.max(80, this.w - padL - padR), availH = Math.max(80, this.h - padT - padB);
+    const k = Math.min(2, Math.max(0.12, Math.min(availW / (x1 - x0 || 1), availH / (y1 - y0 || 1))));
+    this.view.k = k;
+    this.view.x = padL + (availW - (x1 - x0) * k) / 2 - x0 * k;
+    this.view.y = padT + (availH - (y1 - y0) * k) / 2 - y0 * k;
     this.dirty = true;
     this.noteZoom();
   }
@@ -1382,11 +1308,24 @@ export class CodeGraphEngine extends React.Component {
     }
     let best = null, bd = 1e9;
     for (const n of candidates) {
-      const h = nodeSide(n) / 2 + slop;
-      if (Math.abs(p.x - n.x) <= h && Math.abs(p.y - n.y) <= h) {
-        const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
-        if (d < bd) { bd = d; best = n; }
+      if (n.isEndpoint) {
+        const b = socketBox(n);
+        if (p.x > b.x0 - slop && p.x < b.x0 + b.w + slop && p.y > b.y0 - slop && p.y < b.y0 + b.h + slop) {
+          const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
+          if (d < bd) { bd = d; best = n; }
+        }
+        continue;
       }
+      if (n.gitChanged || n.gitStatus) {
+        const h = nodeSide(n) / 2 + slop;
+        if (Math.abs(p.x - n.x) <= h && Math.abs(p.y - n.y) <= h) {
+          const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
+          if (d < bd) { bd = d; best = n; }
+        }
+        continue;
+      }
+      const d = (n.x - p.x) ** 2 + (n.y - p.y) ** 2;
+      if (d < bd && d < (n.r + slop) ** 2) { bd = d; best = n; }
     }
     return best;
   }
@@ -1421,7 +1360,7 @@ export class CodeGraphEngine extends React.Component {
       if (sel && !sel.off && l.s !== sel && l.t !== sel) continue;
       if (branchEdges && !linkIsGitChange(l) && l.s !== focus && l.t !== focus) continue;
       const c = linkCurve(l);
-      const d = distToCurve(p, c.start, c.c1 || { x: c.cx, y: c.cy }, c.end, c.c2);
+      const d = distToCurve(p, c.start, { x: c.cx, y: c.cy }, c.end);
       if (d < bd) { bd = d; best = l; }
     }
     return best;
@@ -1448,17 +1387,8 @@ export class CodeGraphEngine extends React.Component {
     cv.addEventListener('mousedown', e => {
       const [x, y] = pos(e), n = this.pick(x, y);
       if (n) { this.drag = n; n.fixed = true; this.kick(0.3); }
-      else {
-        const box = this.pickFolder(x, y);
-        if (box) {
-          this.dragFolder = box;
-          box.fixed = true;
-          const p = this.toWorld(x, y);
-          this._folderGrab = { dx: p.x - box.cx, dy: p.y - box.cy };
-          this.kick(0.3);
-        } else if (this.pickHop(x, y)) { this._pressHop = true; }
-        else this.pan = { x: e.clientX, y: e.clientY, vx: this.view.x, vy: this.view.y };
-      }
+      else if (this.pickHop(x, y)) { this._pressHop = true; }
+      else this.pan = { x: e.clientX, y: e.clientY, vx: this.view.x, vy: this.view.y };
       cv.style.cursor = 'grabbing';
     });
     onWin('keydown', e => {
@@ -1489,13 +1419,6 @@ export class CodeGraphEngine extends React.Component {
         const p = this.toWorld(x, y);
         this.drag.x = p.x; this.drag.y = p.y; this.drag.vx = 0; this.drag.vy = 0;
         this.kick(0.35);
-      } else if (this.dragFolder) {
-        const p = this.toWorld(x, y);
-        const box = this.dragFolder;
-        const dx = p.x - this._folderGrab.dx - box.cx;
-        const dy = p.y - this._folderGrab.dy - box.cy;
-        this.shiftFolder(box, dx, dy);
-        this.kick(0.35);
       } else if (this.pan) {
         this.view.x = this.pan.vx + (e.clientX - this.pan.x);
         this.view.y = this.pan.vy + (e.clientY - this.pan.y);
@@ -1517,9 +1440,8 @@ export class CodeGraphEngine extends React.Component {
     });
     onWin('mouseup', () => {
       if (this._paused || this._dead) return;
-      const wasDrag = !!this.drag || !!this.dragFolder;
+      const wasDrag = !!this.drag;
       if (this.drag) { this.drag.fixed = false; this.drag = null; }
-      if (this.dragFolder) { this.dragFolder.fixed = false; this.dragFolder = null; }
       this.pan = null;
       cv.style.cursor = (this.hover || this.hoverHop) ? 'pointer' : 'grab';
       this._pressHop = false;
@@ -1566,16 +1488,16 @@ export class CodeGraphEngine extends React.Component {
   tick = () => {
     this._raf = null;
     if (this._dead || this._paused) return;
-    const moving = this.alpha > 0.008 || this.drag || this.dragFolder;
+    const moving = this.alpha > 0.008 || this.drag;
     if (moving) {
       let move = 0;
       try { move = this.step() || 0; } catch (err) { console.error('STEP THREW', err); this.alpha = 0; }
       this.alpha *= 0.94;
       this.dirty = true;
       // Freeze once motion is only micro-jitter — keeps zoomed hubs from simmering.
-      if (!this.drag && !this.dragFolder && move < 0.22) this.alpha = 0;
+      if (!this.drag && move < 0.22) this.alpha = 0;
     }
-    const settled = !(this.alpha > 0.008 || this.drag || this.dragFolder);
+    const settled = !(this.alpha > 0.008 || this.drag);
     // While a refit is pending the view tracks the layout every frame and the
     // loop stays alive, so it cannot stop half-framed no matter how the
     // layout settles. Three settled frames in a row release it.
@@ -1590,9 +1512,8 @@ export class CodeGraphEngine extends React.Component {
       } else this._settle = 0;
     }
     if (this.dirty) { this.draw(); this.dirty = false; }
-    const gapsClear = this._folderForces === false || this._folderOverlap === 0;
-    this.syncCaptureReady(settled && !this._needsFit && gapsClear && !!(this.nodes && this.nodes.length));
-    if (!settled || this._needsFit || !gapsClear) this._raf = requestAnimationFrame(this.tick);
+    this.syncCaptureReady(settled && !this._needsFit && !!(this.nodes && this.nodes.length));
+    if (!settled || this._needsFit) this._raf = requestAnimationFrame(this.tick);
   };
 
   /** Screenshot hook: ready only after the layout has settled. Flow view sets the same attributes. */
@@ -1614,7 +1535,7 @@ export class CodeGraphEngine extends React.Component {
     const ns = this.active || this.nodes;
     if (!ns.length || !this.w) return;
     // Cool forces with alpha so the graph settles instead of simmering forever.
-    const heat = (this.drag || this.dragFolder) ? Math.max(this.alpha, 0.35) : this.alpha;
+    const heat = this.drag ? Math.max(this.alpha, 0.35) : this.alpha;
 
     // Folder cells are always on — forces only run inside the same cell so
     // cross-folder import springs don't mash sibling folders together.
@@ -1680,8 +1601,7 @@ export class CodeGraphEngine extends React.Component {
       this.containCells(ns);
     }
 
-    const folderMove = this.stepFolders(heat);
-    let move = folderMove || 0;
+    let move = 0;
     for (const n of ns) {
       const dx = n.x - (n.px || 0), dy = n.y - (n.py || 0);
       move = Math.max(move, Math.abs(dx), Math.abs(dy));
@@ -1884,7 +1804,7 @@ export class CodeGraphEngine extends React.Component {
       let area = 0;
       for (const n of nodes) {
         const e = extents(n);
-        area += (e.hw * 2 + NODE_GAP + 10) * (e.hh * 2 + NODE_GAP + 36);
+        area += (e.hw * 2 + NODE_GAP + 6) * (e.hh * 2 + NODE_GAP + 6);
       }
       area *= 2.1;
       const w = Math.max(84, Math.sqrt(area * 1.35));
@@ -1924,34 +1844,28 @@ export class CodeGraphEngine extends React.Component {
     const ox = (this.w || 1200) / 2 - ext.w / 2, oy = (this.h || 800) / 2 - ext.h / 2;
 
     const cells = {}, frames = [];
-    const place = (node, x, y, depth, parentKey) => {
-      const body = {
-        key: node.key, label: node.label, color: node.color,
-        x0: x, y0: y, x1: x + node.w, y1: y + node.h,
-        cx: x + node.w / 2, cy: y + node.h / 2, depth,
-        parentKey: parentKey || null, vx: 0, vy: 0, fixed: false,
-      };
+    const place = (node, x, y, depth) => {
       if (node.kids) {
-        frames.push(body);
+        frames.push({
+          key: node.key, label: node.label, color: node.color,
+          x0: x, y0: y, x1: x + node.w, y1: y + node.h, depth,
+        });
         for (const k of node.kids) {
-          place(k, x + PAD + k.lx, y + PAD + HDR + k.ly, depth + 1, node.key);
+          place(k, x + PAD + k.lx, y + PAD + HDR + k.ly, depth + 1);
         }
         return;
       }
-      cells[node.key] = { ...body, n: node.nodes.length };
+      cells[node.key] = {
+        key: node.key, label: node.label, color: node.color, n: node.nodes.length,
+        x0: x, y0: y, x1: x + node.w, y1: y + node.h,
+        cx: x + node.w / 2, cy: y + node.h / 2, depth,
+      };
       for (const n of node.nodes) n.cellKey = node.key;
     };
-    for (const r of roots) place(r, ox + r.lx, oy + r.ly, 0, null);
-    const rootsPlaced = [...frames, ...Object.values(cells)].filter((b) => !b.parentKey);
-    const originN = rootsPlaced.length || 1;
-    this._folderOrigin = {
-      x: rootsPlaced.reduce((s, b) => s + b.cx, 0) / originN,
-      y: rootsPlaced.reduce((s, b) => s + b.cy, 0) / originN,
-    };
+    for (const r of roots) place(r, ox + r.lx, oy + r.ly, 0);
 
     this.cells = cells;
     this.frames = frames;
-    this.seedFolderAffinity();
   }
 
   seedFolderAffinity() {
@@ -2023,40 +1937,42 @@ export class CodeGraphEngine extends React.Component {
     const { x: vx, y: vy, k } = this.view;
     ctx.save();
     ctx.clearRect(0, 0, this.w, this.h);
+    ctx.fillStyle = INK.bg;
+    ctx.fillRect(0, 0, this.w, this.h);
     ctx.translate(vx, vy); ctx.scale(k, k);
 
     if (!this.cells) this.buildCells(this.active || this.nodes);
-    if (this._folderForces !== false) this.separateFolderGaps();
-    const rects = this.drawnFolderRects();
+    const rects = [...(this.frames || []), ...Object.values(this.cells || {})];
     this.rects = rects;
-    this._folderOverlap = this._folderForces === false ? 0 : this.countDrawnOverlaps(rects);
-    console.assert(this._folderOverlap === 0, 'folder rects overlap', this._folderOverlap);
-    const folderFade = (this.hover || (this.state.selId && this.byId[this.state.selId])) ? 0.45 : 1;
+    const hoverFocus = this.hover || (this.state.selId ? this.byId[this.state.selId] : null);
+    const hotCells = new Set();
+    if (hoverFocus) {
+      const mark = (n) => { if (n?.cellKey) hotCells.add(n.cellKey); };
+      mark(hoverFocus);
+      for (const n of this.neighborsOf(hoverFocus)) mark(n);
+    }
+    const boxFade = (r) => {
+      if (!hoverFocus) return 1;
+      if (hotCells.has(r.key)) return 1;
+      for (const key of hotCells) if (key.startsWith(`${r.key}/`)) return 1;
+      return 0.22;
+    };
     ctx.lineWidth = 1 / k;
     for (const r of rects) {
       const w = r.x1 - r.x0, h = r.y1 - r.y0;
       const d = r.depth || 0;
       const nested = d > 0;
-      ctx.globalAlpha = folderFade * (nested ? Math.max(0.04, 0.07 - d * 0.015) : 0.035);
+      const fade = boxFade(r);
+      ctx.globalAlpha = fade * (nested ? Math.max(0.04, 0.07 - d * 0.015) : 0.035);
       ctx.fillStyle = r.color;
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.fill();
-      ctx.globalAlpha = folderFade * (nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5);
+      ctx.globalAlpha = fade * (nested ? Math.max(0.22, 0.4 - d * 0.06) : 0.5);
       ctx.strokeStyle = r.color;
       ctx.beginPath(); ctx.roundRect(r.x0, r.y0, w, h, nested ? 8 : 12); ctx.stroke();
     }
-    if (this._debugRects) {
-      const stroke = 0.5 / Math.max(k, 0.05);
-      ctx.save();
-      ctx.strokeStyle = '#ff2bd6';
-      ctx.lineWidth = 2 / Math.max(k, 0.05);
-      ctx.setLineDash([5 / k, 3 / k]);
-      for (const r of rects) {
-        ctx.strokeRect(r.x0 - stroke, r.y0 - stroke, (r.x1 - r.x0) + stroke * 2, (r.y1 - r.y0) + stroke * 2);
-      }
-      ctx.restore();
-    }
-    this._frameLabels = rects.map((r) => ({
+    this._frameLabels = rects.map(r => ({
       text: r.label || r.key, color: r.color, nested: (r.depth || 0) > 0,
+      fade: boxFade(r),
       x: vx + r.x0 * k, y: vy + r.y0 * k, w: (r.x1 - r.x0) * k,
     }));
 
@@ -2090,36 +2006,6 @@ export class CodeGraphEngine extends React.Component {
     const hopOn = this.state.showHops !== false;
     const selHopKey = this.state.selHopKey;
     const hopLabelLinks = [];
-    const fanAt = new Map();
-    if (this.state.focusOn) {
-      const byTarget = new Map();
-      const seenPair = new Set();
-      for (const l of linkList) {
-        if (!l?.s || !l?.t || hopKindOf(l)) continue;
-        const pair = `${l.s.id}>${l.t.id}`;
-        if (seenPair.has(pair)) continue;
-        seenPair.add(pair);
-        const list = byTarget.get(l.t.id) || [];
-        list.push(l);
-        byTarget.set(l.t.id, list);
-      }
-      for (const list of byTarget.values()) {
-        if (list.length < 2) continue;
-        let sx = 0, sy = 0;
-        for (const l of list) {
-          sx += l.s.x - l.t.x;
-          sy += l.s.y - l.t.y;
-        }
-        const mean = Math.atan2(sy, sx);
-        const span = Math.min(Math.PI * 0.95, 0.45 + list.length * 0.12);
-        list.sort((a, b) => Math.atan2(a.s.y - a.t.y, a.s.x - a.t.x) - Math.atan2(b.s.y - b.t.y, b.s.x - b.t.x));
-        list.forEach((l, i) => {
-          const t = list.length === 1 ? 0.5 : i / (list.length - 1);
-          fanAt.set(l, mean - span / 2 + t * span);
-        });
-      }
-    }
-    const drawnPairs = new Set();
     for (const l of linkList) {
       const typed = hopKindOf(l);
       const isCall = l.kind === 'call';
@@ -2131,35 +2017,51 @@ export class CodeGraphEngine extends React.Component {
       const contextEdge = branchEdges && !gitChange;
       if (contextEdge && !nodeOn && !selectedHop && !hoverHop) continue;
       const dim = q && !(l.s.id.toLowerCase().includes(q) || l.t.id.toLowerCase().includes(q));
-      if (!typed) {
-        const pair = `${l.s.id}>${l.t.id}`;
-        if (drawnPairs.has(pair)) continue;
-        drawnPairs.add(pair);
-      }
-      const c = linkCurve(l, fanAt.get(l));
-      const other = nodeOn ? (l.s === focus ? l.t : l.s) : null;
-      const strokePx = 1.35 / Math.max(k, 0.05);
+      const c = linkCurve(l);
       if (typed && hopOn) {
-        ctx.globalAlpha = (selectedHop || hoverHop || nodeOn) ? 0.95 : (focus ? 0.06 : 0.28);
-        ctx.lineWidth = strokePx;
+        // Quiet until a connected file or this hop is the focus — idle 0.72
+        // made every Drizzle/HTTP edge a wall and hid branch colors.
+        if (selectedHop || hoverHop) {
+          ctx.globalAlpha = 1;
+          ctx.lineWidth = (selectedHop ? 3.1 : 2.4) / k;
+        } else if (contextEdge) {
+          ctx.globalAlpha = 0.1;
+          ctx.lineWidth = 0.65 / k;
+        } else if (nodeOn) {
+          ctx.globalAlpha = 0.92;
+          ctx.lineWidth = 2.05 / k;
+        } else if (focus || selHopKey) {
+          ctx.globalAlpha = 0.07;
+          ctx.lineWidth = 0.7 / k;
+        } else {
+          ctx.globalAlpha = 0.14;
+          ctx.lineWidth = 0.75 / k;
+        }
         ctx.strokeStyle = hopColor(l);
-        ctx.setLineDash(typed === 'http' ? [4, 3] : []);
-      } else {
-        ctx.strokeStyle = (nodeOn && other?.gcolor) ? other.gcolor : (isCall ? INK.call : TEAL);
-        const hot = nodeOn || hoverHop || selectedHop;
-        ctx.globalAlpha = hot ? 0.95 : 0.6;
-        if (contextEdge && !nodeOn) ctx.globalAlpha = 0.07;
-        if (dim && !nodeOn) ctx.globalAlpha *= 0.35;
-        ctx.lineWidth = strokePx;
+        ctx.setLineDash(typed === 'http' ? [5 / k * k, 4] : []);
+      } else if (this.state.focusOn) {
+        ctx.globalAlpha = 0.92;
+        ctx.strokeStyle = INK.call;
+        ctx.lineWidth = 1.45;
         ctx.setLineDash([]);
+      } else {
+        const on = focus ? nodeOn : true;
+        if (contextEdge) {
+          ctx.globalAlpha = 0.08;
+        } else {
+          ctx.globalAlpha = on ? (focus ? 0.9 : isCall ? 0.34 : hopOn ? 0.12 : 0.26) : 0.05;
+        }
+        if (dim && !on) ctx.globalAlpha *= 0.3;
+        ctx.strokeStyle = isCall ? INK.call : (on && focus && !contextEdge ? l.t.color : INK.edge);
+        ctx.lineWidth = contextEdge
+          ? (isCall ? 0.55 : 0.45)
+          : isCall ? Math.min(2.6, 0.7 + l.weight * 0.3) : Math.min(3.2, 0.55 + l.weight * 0.28);
+        ctx.setLineDash(isCall ? [5 / k * k, 4] : []);
       }
-      ctx.lineCap = 'butt';
-      ctx.lineJoin = 'round';
-      const tangentX = c.end.x - c.c2.x;
-      const tangentY = c.end.y - c.c2.y;
+
       ctx.beginPath();
       ctx.moveTo(c.start.x, c.start.y);
-      ctx.bezierCurveTo(c.c1.x, c.c1.y, c.c2.x, c.c2.y, c.end.x, c.end.y);
+      ctx.quadraticCurveTo(c.cx, c.cy, c.end.x, c.end.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
@@ -2167,9 +2069,30 @@ export class CodeGraphEngine extends React.Component {
         hopLabelLinks.push({ l, c, selectedHop });
       }
 
-      if (!typed) {
+      if ((this.state.focusOn && !typed) || (nodeOn && focus && !typed && !contextEdge)) {
+        const ang = Math.atan2(c.end.y - c.cy, c.end.x - c.cx);
+        ctx.globalAlpha = this.state.focusOn ? 0.95 : ctx.globalAlpha;
         ctx.fillStyle = ctx.strokeStyle;
-        arrowHead(ctx, c.end, Math.atan2(tangentY, tangentX), k);
+        if (isCall) {
+          // a plug prong meeting the socket, rather than an arrowhead
+          const px = c.end.x - Math.cos(ang) * 1.5, py = c.end.y - Math.sin(ang) * 1.5;
+          ctx.lineWidth = 3.4;
+          ctx.strokeStyle = INK.call;
+          ctx.beginPath();
+          ctx.moveTo(px - Math.cos(ang) * 5.5, py - Math.sin(ang) * 5.5);
+          ctx.lineTo(px, py);
+          ctx.stroke();
+        } else {
+          const dx = c.end.x - c.start.x, dy = c.end.y - c.start.y;
+          const d = Math.sqrt(dx * dx + dy * dy) || 1;
+          const ax = c.end.x - dx / d * (l.t.r + 2), ay = c.end.y - dy / d * (l.t.r + 2);
+          const head = this.state.focusOn ? Math.max(9, 11 / k) : 7;
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(ax - Math.cos(ang - 0.42) * head, ay - Math.sin(ang - 0.42) * head);
+          ctx.lineTo(ax - Math.cos(ang + 0.42) * head, ay - Math.sin(ang + 0.42) * head);
+          ctx.closePath(); ctx.fill();
+        }
       }
     }
 
@@ -2215,8 +2138,10 @@ export class CodeGraphEngine extends React.Component {
     }
     ctx.textBaseline = 'alphabetic';
 
+    const labels = [];
     const hlGit = this.state.highlightGit;
     const focusMode = this.state.focusOn;
+    // In focus, hop distance owns opacity. Changed files stay green fill/ring.
     const showGit = hlGit || focusMode;
     const drawNodes = [];
     const seenNode = new Set();
@@ -2231,8 +2156,6 @@ export class CodeGraphEngine extends React.Component {
         if (n) drawNodes.push(n);
       }
     }
-    const mono = '"JetBrains Mono", ui-monospace, monospace';
-    const labelQueue = [];
     for (const n of drawNodes) {
       const match = !q || n.id.toLowerCase().includes(q);
       const on = !focus || near.has(n.id);
@@ -2240,30 +2163,55 @@ export class CodeGraphEngine extends React.Component {
       let alpha = focusMode
         ? (n.focusOpacity ?? 1) * (match ? 1 : 0.25)
         : (on ? 1 : 0.16) * (match ? 1 : 0.2);
-      if (!focusMode && showGit && !n.gitChanged && !peek) alpha *= 0.28;
-      if (!focusMode && showGit && n.gitStatus === 'D') alpha *= 0.85;
-      const folderFill = (!focusMode && showGit && !n.gitChanged && !peek) ? muteFolderColor(n.color) : n.color;
-      const changed = showGit && (n.gitChanged || n.gitStatus);
-      if (changed && !n.isEndpoint) {
+      // With branch colors on, mute unchanged so folder greens never look like adds —
+      // unless this neighbor was just revealed by hovering a changed file.
+      // Focus mode does not use that dimming — opacity is hop distance only.
+      const neighborhood = !!(focus && on);
+      if (!focusMode && hlGit && !n.gitChanged && !peek && !neighborhood) alpha *= 0.28;
+      if (!focusMode && hlGit && n.gitStatus === 'D' && !neighborhood) alpha *= 0.85;
+      const folderFill = (!focusMode && hlGit && !n.gitChanged && !peek && !neighborhood) ? muteFolderColor(n.color) : n.color;
+      if (focusMode) {
+        ctx.globalAlpha = Math.min(0.55, alpha) * 0.7;
+        ctx.fillStyle = '#9184d9';
+        ctx.beginPath();
+        if (n.isEndpoint) {
+          const b = socketBox(n);
+          ctx.roundRect(b.x0 - 5, b.y0 - 5, b.w + 10, b.h + 10, 6);
+        } else {
+          ctx.arc(n.x, n.y, n.r + 7, 0, 6.2832);
+        }
+        ctx.fill();
+      }
+      if (n.isEndpoint) {
+        const gitFill = showGit && n.gitStatus === 'A' ? GIT.add
+          : showGit && n.gitStatus === 'D' ? GIT.del
+          : (!focusMode && hlGit && !n.gitChanged && !peek ? folderFill : null);
+        const emph = (n === sel || n === labeled) ? INK.text
+          : (showGit && n.gitStatus === 'M') ? GIT.edit
+          : (showGit && n.gitStatus === 'A') ? '#12c45a'
+          : (showGit && n.gitStatus === 'D') ? '#ff8a95'
+          : (peek && !n.gitChanged ? INK.text : null)
+          || (q && match && q.length > 1 ? INK.text : null);
+        drawSocket(ctx, n, k, alpha, emph, gitFill, showGit && n.gitStatus === 'D');
+      } else if (showGit && n.gitChanged) {
         const side = nodeSide(n);
         const h = side / 2;
         const rx = side * 0.22;
-        const x0 = n.x - h;
-        const y0 = n.y - h;
+        const x0 = n.x - h, y0 = n.y - h;
         const fr = fillFractions(n.gitAdds, n.gitDels, n.lines, n.gitStatus);
-        const ringOn = n === this.hover || n === sel || n === labeled;
+        const ringOn = n === sel || n === labeled;
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.beginPath();
         ctx.roundRect(x0, y0, side, side, rx);
         ctx.clip();
+        ctx.fillStyle = INK.bg;
+        ctx.fillRect(x0, y0, side, side);
         if (fr) {
-          ctx.fillStyle = INK.bg;
-          ctx.fillRect(x0, y0, side, side);
           const gH = side * (fr.g || 0);
           const rH = fr.r ? Math.max(side * fr.r, n.gitDels ? 2.5 / k : 0) : 0;
-          ctx.globalAlpha = alpha * 0.85;
           if (gH) {
+            ctx.globalAlpha = alpha * 0.85;
             ctx.fillStyle = GIT.add;
             ctx.fillRect(x0, y0 + side - gH, side, gH);
           }
@@ -2273,77 +2221,134 @@ export class CodeGraphEngine extends React.Component {
             ctx.fillRect(x0, y0 + side - gH - rH, side, rH);
           }
         } else {
-          ctx.globalAlpha = alpha * 0.16;
-          ctx.fillStyle = n.gcolor || '#8aa1ea';
+          ctx.globalAlpha = alpha * 0.55;
+          ctx.fillStyle = folderFill;
           ctx.fillRect(x0, y0, side, side);
         }
         ctx.restore();
         ctx.beginPath();
         ctx.roundRect(x0, y0, side, side, rx);
-        ctx.lineWidth = (ringOn ? 2.2 : 1.15) / k;
-        ctx.strokeStyle = ringOn ? '#e9e9ed' : 'rgba(255,255,255,0.45)';
-        ctx.globalAlpha = Math.max(alpha, 0.9);
+        ctx.lineWidth = (ringOn ? 2.5 : 1.15) / k;
+        ctx.strokeStyle = ringOn ? INK.text : 'rgba(255,255,255,0.45)';
+        ctx.globalAlpha = ringOn ? 0.95 : Math.max(alpha, 0.85);
         ctx.stroke();
-      } else if (n.isEndpoint) {
-        const gitFill = showGit && n.gitStatus === 'A' ? GIT.add
-          : showGit && n.gitStatus === 'D' ? GIT.del
-          : (!focusMode && showGit && !n.gitChanged && !peek ? folderFill : null);
-        const emph = (n === sel || n === labeled) ? INK.text
-          : (showGit && n.gitStatus === 'M') ? GIT.edit
-          : (showGit && n.gitStatus === 'A') ? '#12c45a'
-          : (showGit && n.gitStatus === 'D') ? '#ff8a95'
-          : null;
-        drawSocket(ctx, n, k, alpha, emph, gitFill, showGit && n.gitStatus === 'D');
       } else {
         ctx.globalAlpha = alpha;
         ctx.beginPath();
         ctx.arc(n.x, n.y, n.r, 0, 6.2832);
+        // Added = neon green fill; deleted = red; edited keep (unmuted) folder color + ring.
         if (showGit && n.gitStatus === 'A') ctx.fillStyle = GIT.add;
         else if (showGit && n.gitStatus === 'D') ctx.fillStyle = GIT.del;
-        else if (showGit && n.gitStatus === 'M') ctx.fillStyle = folderFill;
         else ctx.fillStyle = folderFill;
         ctx.fill();
-        if (n === this.hover || n === sel || n === labeled) {
+        if (n === sel || n === labeled) {
           ctx.lineWidth = 2.5 / k; ctx.strokeStyle = INK.text; ctx.globalAlpha = 0.95; ctx.stroke();
+        } else if (peek && !n.gitChanged) {
+          ctx.lineWidth = 1.6 / k; ctx.strokeStyle = INK.text; ctx.globalAlpha = 0.85; ctx.stroke();
         } else if (showGit && n.gitStatus === 'M') {
+          // Edited = bright green ring. Focus keeps hop opacity; the color is the status.
           ctx.lineWidth = 2.4 / k; ctx.strokeStyle = GIT.edit; ctx.globalAlpha = focusMode ? alpha : 1; ctx.stroke();
         } else if (showGit && n.gitStatus === 'A') {
           ctx.lineWidth = 1.6 / k; ctx.strokeStyle = '#12c45a'; ctx.globalAlpha = focusMode ? alpha : 0.95; ctx.stroke();
         } else if (showGit && n.gitStatus === 'D') {
           ctx.lineWidth = 1.8 / k; ctx.strokeStyle = '#ff8a95'; ctx.globalAlpha = focusMode ? alpha : 0.95;
           ctx.setLineDash([3 / k, 2.5 / k]); ctx.stroke(); ctx.setLineDash([]);
+        } else if (q && match && q.length > 1) {
+          ctx.lineWidth = 1.5 / k; ctx.strokeStyle = INK.text; ctx.globalAlpha = 0.8; ctx.stroke();
         }
       }
-      const hoverNode = n === this.hover || n === sel;
-      const showLabel = hoverNode || (q && match) || changed || (focusMode && (n.focusRole === 'seed' || n.focusPinned));
-      if (showLabel) {
-        labelQueue.push({
-          n, changed, on, alpha, hoverNode,
-          name: n.name || n.label || '',
+      // One neighborhood title at a time (Tab / Shift+Tab cycles). Search hits still collide-cull.
+      // Revealed neighbors of a changed file all get names while hovered.
+      const primary = labeled && n === labeled;
+      const searchHit = q && q.length > 1 && match;
+      const gitHit = !focusMode && hlGit && n.gitChanged && (this.state.onlyGit || !q);
+      const revealHit = peek && n !== focus;
+      const focusKeep = focusMode && (n.focusRole === 'seed' || n.focusPinned);
+      if (focusMode || primary || searchHit || gitHit || revealHit) {
+        labels.push({
+          n,
+          on: focusMode ? true : on,
+          primary: primary || focusKeep,
+          searchHit: searchHit || gitHit || revealHit,
         });
       }
     }
-    if (focusMode) {
+
+    // Draw primary label last so it wins overlaps against search hits
+    labels.sort((a, b) => (a.primary === b.primary ? b.n.r - a.n.r : a.primary ? 1 : -1));
+    const placed = [];
+    ctx.textAlign = 'center';
+    for (const L of labels) {
+      const n = L.n;
+      const size = Math.max(9, Math.min(13, 9.5 + n.r * 0.22)) / k;
+      ctx.font = `${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
+      const text = (this.state.focusOn && n.focusLabel) ? n.focusLabel : n.label;
+      const w = ctx.measureText(text).width;
+      const top = n.isEndpoint ? socketBox(n).y0 : n.y - n.r;
+      const y = top - 5 / k;
+      const box = { x0: n.x - w / 2 - 3 / k, x1: n.x + w / 2 + 3 / k, y0: y - size, y1: y + 3 / k };
+      if (!L.primary) {
+        let hit = false;
+        for (const p of placed) {
+          if (box.x0 < p.x1 && box.x1 > p.x0 && box.y0 < p.y1 && box.y1 > p.y0) { hit = true; break; }
+        }
+        if (hit) continue;
+      }
+      placed.push(box);
+      ctx.globalAlpha = 0.78;
+      ctx.fillStyle = INK.plate;
+      ctx.beginPath();
+      ctx.roundRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0, 3);
+      ctx.fill();
+      ctx.globalAlpha = L.on ? 0.94 : 0.15;
+      ctx.fillStyle = n.isEndpoint && !L.on ? INK.call : INK.text;
+      ctx.fillText(text, n.x, y);
+    }
+    if (this.state.focusOn) {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       for (const n of drawNodes) {
         if (!n.focusBadge) continue;
-        const text = n.focusBadge === 'touched' ? 'touched' : 'untouched';
+        const text = n.focusBadge === 'touched' ? '⚠️ touched' : '✅ untouched';
         const size = 11 / k;
         ctx.font = `${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
         const w = ctx.measureText(text).width;
         const x = n.x + (n.isEndpoint ? socketBox(n).w / 2 : n.r) + 8 / k;
-        ctx.globalAlpha = 0.9;
-        ctx.fillStyle = n.focusBadge === 'touched' ? '#e6c07b' : GIT.add;
-        ctx.fillText(text, x, n.y);
+        const y = n.y;
+        const padX = 4 / k;
+        const padY = 3 / k;
+        ctx.globalAlpha = 0.96;
+        ctx.fillStyle = INK.plate;
+        ctx.beginPath();
+        ctx.roundRect(x - padX, y - size / 2 - padY, w + padX * 2, size + padY * 2, 4 / k);
+        ctx.fill();
+        ctx.strokeStyle = n.focusBadge === 'touched' ? '#e6c07b' : GIT.add;
+        ctx.lineWidth = 1 / k;
+        ctx.stroke();
+        ctx.fillStyle = n.focusBadge === 'touched' ? '#e6c07b' : '#d7ffe8';
+        ctx.fillText(text, x, y);
       }
       ctx.textBaseline = 'alphabetic';
     }
     ctx.restore();
-    this._folderLabelBoxes = this.paintFolderLabels(folderFade);
-    this.drawScreenLabels(labelQueue, mono);
-    this.positionTooltip();
+
+    // folder names live in screen space so they stay 10px at any zoom
+    if (this._frameLabels) {
+      ctx.save();
+      ctx.textAlign = 'left';
+      ctx.font = '10px Inter, ui-sans-serif, system-ui, sans-serif';
+      for (const L of this._frameLabels) {
+        ctx.font = `${L.nested ? 9 : 10}px Inter, ui-sans-serif, system-ui, sans-serif`;
+        // drop the name rather than let it run over the neighbouring frame
+        if (ctx.measureText(L.text).width > L.w + 8) continue;
+        ctx.globalAlpha = (L.fade == null ? 1 : L.fade) * (L.nested ? 0.72 : 0.95);
+        ctx.fillStyle = L.color;
+        ctx.fillText(L.text, L.x + 1, L.y - 4);
+      }
+      ctx.restore();
+    }
     this.positionHopCard();
+    this.positionTooltip();
   }
 
   noteLayoutFrame() {
