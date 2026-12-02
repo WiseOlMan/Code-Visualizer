@@ -79,9 +79,22 @@ function squarePort(n, fx, fy) {
   const scale = Math.max(Math.abs(dx) / h, Math.abs(dy) / h) || 1;
   return { x: n.x + dx / scale, y: n.y + dy / scale };
 }
+function circlePort(n, fx, fy) {
+  const dx = fx - n.x;
+  const dy = fy - n.y;
+  const d = Math.sqrt(dx * dx + dy * dy) || 1;
+  const rad = (n.r || 6) + 2;
+  return { x: n.x + (dx / d) * rad, y: n.y + (dy / d) * rad };
+}
+function nodePort(n, fx, fy) {
+  if (!n) return { x: fx, y: fy };
+  if (n.isEndpoint) return socketPort(n, fx, fy);
+  if (n.gitChanged || n.gitStatus) return squarePort(n, fx, fy);
+  return circlePort(n, fx, fy);
+}
 function linkCurve(l) {
-  const end = l.t?.isEndpoint ? socketPort(l.t, l.s.x, l.s.y) : { x: l.t.x, y: l.t.y };
-  const start = l.s?.isEndpoint ? socketPort(l.s, l.t.x, l.t.y) : { x: l.s.x, y: l.s.y };
+  const end = nodePort(l.t, l.s.x, l.s.y);
+  const start = nodePort(l.s, l.t.x, l.t.y);
   const mx = (start.x + end.x) / 2, my = (start.y + end.y) / 2;
   const dx = end.x - start.x, dy = end.y - start.y;
   const typed = hopKindOf(l);
@@ -406,7 +419,7 @@ export class CodeGraphEngine extends React.Component {
     this.tipRef = React.createRef();
     this.view = { x: 0, y: 0, k: 1 };
     this.nodes = []; this.links = []; this.byId = {};
-    this.hover = null; this.hoverHop = null; this.drag = null; this.pan = null;
+    this.hover = null; this.hoverHop = null; this.drag = null; this.dragFolder = null; this.pan = null;
     this.alpha = 1;
     if (p.active !== false && typeof window !== 'undefined') {
       const fromUrl = decodeFocusQuery(window.location.search);
@@ -1228,6 +1241,22 @@ export class CodeGraphEngine extends React.Component {
     return best;
   }
 
+  pickFolder(px, py) {
+    const p = this.toWorld(px, py);
+    const rects = this.rects?.length
+      ? this.rects
+      : [...(this.frames || []), ...Object.values(this.cells || {})];
+    let best = null;
+    let area = Infinity;
+    for (const r of rects) {
+      if (p.x < r.x0 || p.x > r.x1 || p.y < r.y0 || p.y > r.y1) continue;
+      const a = Math.abs((r.x1 - r.x0) * (r.y1 - r.y0));
+      if (a < area) { area = a; best = r; }
+    }
+    if (!best?.key) return null;
+    return this.cells?.[best.key] || (this.frames || []).find((f) => f.key === best.key) || null;
+  }
+
   pickHop(px, py) {
     if (this.state.showHops === false) return null;
     const p = this.toWorld(px, py);
@@ -1269,8 +1298,17 @@ export class CodeGraphEngine extends React.Component {
     cv.addEventListener('mousedown', e => {
       const [x, y] = pos(e), n = this.pick(x, y);
       if (n) { this.drag = n; n.fixed = true; this.kick(0.3); }
-      else if (this.pickHop(x, y)) { this._pressHop = true; }
-      else this.pan = { x: e.clientX, y: e.clientY, vx: this.view.x, vy: this.view.y };
+      else {
+        const box = this.pickFolder(x, y);
+        if (box) {
+          this.dragFolder = box;
+          box.fixed = true;
+          const p = this.toWorld(x, y);
+          this._folderGrab = { dx: p.x - box.cx, dy: p.y - box.cy };
+          this.kick(0.3);
+        } else if (this.pickHop(x, y)) { this._pressHop = true; }
+        else this.pan = { x: e.clientX, y: e.clientY, vx: this.view.x, vy: this.view.y };
+      }
       cv.style.cursor = 'grabbing';
     });
     onWin('keydown', e => {
@@ -1301,6 +1339,13 @@ export class CodeGraphEngine extends React.Component {
         const p = this.toWorld(x, y);
         this.drag.x = p.x; this.drag.y = p.y; this.drag.vx = 0; this.drag.vy = 0;
         this.kick(0.35);
+      } else if (this.dragFolder) {
+        const p = this.toWorld(x, y);
+        const box = this.dragFolder;
+        const dx = p.x - this._folderGrab.dx - box.cx;
+        const dy = p.y - this._folderGrab.dy - box.cy;
+        this.shiftFolder(box, dx, dy);
+        this.kick(0.35);
       } else if (this.pan) {
         this.view.x = this.pan.vx + (e.clientX - this.pan.x);
         this.view.y = this.pan.vy + (e.clientY - this.pan.y);
@@ -1322,8 +1367,9 @@ export class CodeGraphEngine extends React.Component {
     });
     onWin('mouseup', () => {
       if (this._paused || this._dead) return;
-      const wasDrag = !!this.drag;
+      const wasDrag = !!this.drag || !!this.dragFolder;
       if (this.drag) { this.drag.fixed = false; this.drag = null; }
+      if (this.dragFolder) { this.dragFolder.fixed = false; this.dragFolder = null; }
       this.pan = null;
       cv.style.cursor = (this.hover || this.hoverHop) ? 'pointer' : 'grab';
       this._pressHop = false;
@@ -1370,16 +1416,16 @@ export class CodeGraphEngine extends React.Component {
   tick = () => {
     this._raf = null;
     if (this._dead || this._paused) return;
-    const moving = this.alpha > 0.008 || this.drag;
+    const moving = this.alpha > 0.008 || this.drag || this.dragFolder;
     if (moving) {
       let move = 0;
       try { move = this.step() || 0; } catch (err) { console.error('STEP THREW', err); this.alpha = 0; }
       this.alpha *= 0.94;
       this.dirty = true;
       // Freeze once motion is only micro-jitter — keeps zoomed hubs from simmering.
-      if (!this.drag && move < 0.22) this.alpha = 0;
+      if (!this.drag && !this.dragFolder && move < 0.22) this.alpha = 0;
     }
-    const settled = !(this.alpha > 0.008 || this.drag);
+    const settled = !(this.alpha > 0.008 || this.drag || this.dragFolder);
     // While a refit is pending the view tracks the layout every frame and the
     // loop stays alive, so it cannot stop half-framed no matter how the
     // layout settles. Three settled frames in a row release it.
@@ -1417,7 +1463,7 @@ export class CodeGraphEngine extends React.Component {
     const ns = this.active || this.nodes;
     if (!ns.length || !this.w) return;
     // Cool forces with alpha so the graph settles instead of simmering forever.
-    const heat = this.drag ? Math.max(this.alpha, 0.35) : this.alpha;
+    const heat = (this.drag || this.dragFolder) ? Math.max(this.alpha, 0.35) : this.alpha;
 
     // Folder cells are always on — forces only run inside the same cell so
     // cross-folder import springs don't mash sibling folders together.
@@ -1483,13 +1529,192 @@ export class CodeGraphEngine extends React.Component {
       this.containCells(ns);
     }
 
-    let move = 0;
+    const folderMove = this.stepFolders(heat);
+    let move = folderMove || 0;
     for (const n of ns) {
       const dx = n.x - (n.px || 0), dy = n.y - (n.py || 0);
       move = Math.max(move, Math.abs(dx), Math.abs(dy));
       n.px = n.x; n.py = n.y;
     }
     return move;
+  }
+
+  // Folder boxes. Files keep the forces above and ride along when their box moves.
+  // Import attract is per cross-folder import. Center pull is gentle. Rectangles
+  // separate with a hard 12px gap and never overlap once the sim cools.
+  stepFolders(heat) {
+    const cells = this.cells;
+    if (!cells) return 0;
+    const frames = this.frames || [];
+    const bodies = [...frames, ...Object.values(cells)];
+    if (bodies.length < 2) return 0;
+    const FOLDER_IMPORT_ATTRACT = 0.12;
+    const FOLDER_CENTER = 0.006;
+    const FOLDER_DAMP = 0.62;
+    const FOLDER_GAP = 12;
+    const FOLDER_SPEED = 14;
+    const byKey = new Map(bodies.map((b) => [b.key, b]));
+    const children = new Map();
+    for (const b of bodies) {
+      const list = children.get(b.parentKey || '') || [];
+      list.push(b);
+      children.set(b.parentKey || '', list);
+    }
+    const leafWeight = new Map();
+    const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    for (const l of (this.activeLinks || this.links)) {
+      if (!l?.s || !l?.t || l.kind !== 'import') continue;
+      const a = l.s.cellKey;
+      const b = l.t.cellKey;
+      if (!a || !b || a === b) continue;
+      const key = pairKey(a, b);
+      leafWeight.set(key, (leafWeight.get(key) || 0) + 1);
+    }
+    const descCache = new Map();
+    const descendants = (b) => {
+      if (descCache.has(b.key)) return descCache.get(b.key);
+      const keys = new Set(cells[b.key] ? [b.key] : []);
+      for (const c of children.get(b.key) || []) {
+        for (const k of descendants(c)) keys.add(k);
+      }
+      descCache.set(b.key, keys);
+      return keys;
+    };
+    const between = (a, b) => {
+      let n = 0;
+      for (const x of descendants(a)) {
+        for (const y of descendants(b)) n += leafWeight.get(pairKey(x, y)) || 0;
+      }
+      return n;
+    };
+    for (const group of children.values()) {
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const a = group[i];
+          const b = group[j];
+          const count = between(a, b);
+          if (!count) continue;
+          const dx = b.cx - a.cx;
+          const dy = b.cy - a.cy;
+          const d = Math.sqrt(dx * dx + dy * dy) || 1;
+          const f = count * FOLDER_IMPORT_ATTRACT * heat;
+          const ux = (dx / d) * f;
+          const uy = (dy / d) * f;
+          if (!a.fixed) { a.vx += ux; a.vy += uy; }
+          if (!b.fixed) { b.vx -= ux; b.vy -= uy; }
+        }
+      }
+    }
+    const origin = this._folderOrigin || { x: (this.w || 0) / 2, y: (this.h || 0) / 2 };
+    for (const b of bodies) {
+      if (b.fixed) { b.vx = 0; b.vy = 0; continue; }
+      const parent = b.parentKey ? byKey.get(b.parentKey) : null;
+      const tx = parent ? parent.cx : origin.x;
+      const ty = parent ? parent.cy : origin.y;
+      b.vx += (tx - b.cx) * FOLDER_CENTER * heat;
+      b.vy += (ty - b.cy) * FOLDER_CENTER * heat;
+      b.vx *= FOLDER_DAMP;
+      b.vy *= FOLDER_DAMP;
+      if (Math.abs(b.vx) < 0.02) b.vx = 0;
+      if (Math.abs(b.vy) < 0.02) b.vy = 0;
+    }
+    const before = new Map(bodies.map((b) => [b.key, { cx: b.cx, cy: b.cy }]));
+    const shiftBody = (b, dx, dy) => {
+      if (!dx && !dy) return;
+      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
+      b.cx += dx; b.cy += dy;
+    };
+    const shiftTree = (b, dx, dy) => {
+      if (!dx && !dy) return;
+      shiftBody(b, dx, dy);
+      for (const c of children.get(b.key) || []) shiftTree(c, dx, dy);
+    };
+    const walk = (b, pdx, pdy) => {
+      const ownDx = b.fixed ? 0 : Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vx));
+      const ownDy = b.fixed ? 0 : Math.max(-FOLDER_SPEED, Math.min(FOLDER_SPEED, b.vy));
+      shiftBody(b, pdx + ownDx, pdy + ownDy);
+      for (const c of children.get(b.key) || []) walk(c, pdx + ownDx, pdy + ownDy);
+    };
+    for (const b of children.get('') || []) walk(b, 0, 0);
+    const separate = (list) => {
+      for (let it = 0; it < 24; it++) {
+        let moved = false;
+        for (let i = 0; i < list.length; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            const a = list[i];
+            const b = list[j];
+            const ox = Math.min(a.x1, b.x1) + FOLDER_GAP - Math.max(a.x0, b.x0);
+            const oy = Math.min(a.y1, b.y1) + FOLDER_GAP - Math.max(a.y0, b.y0);
+            if (ox <= 0 || oy <= 0) continue;
+            if (a.fixed && b.fixed) continue;
+            const sx = a.cx <= b.cx ? -1 : 1;
+            const sy = a.cy <= b.cy ? -1 : 1;
+            const px = ox < oy ? sx * ox : 0;
+            const py = ox < oy ? 0 : sy * oy;
+            if (a.fixed) shiftTree(b, -px, -py);
+            else if (b.fixed) shiftTree(a, px, py);
+            else { shiftTree(a, px / 2, py / 2); shiftTree(b, -px / 2, -py / 2); }
+            moved = true;
+          }
+        }
+        if (!moved) break;
+      }
+    };
+    for (const list of children.values()) separate(list);
+    const inset = 8;
+    for (const b of bodies) {
+      const parent = b.parentKey ? byKey.get(b.parentKey) : null;
+      if (!parent) continue;
+      let dx = 0;
+      let dy = 0;
+      if (b.x0 < parent.x0 + inset) dx = parent.x0 + inset - b.x0;
+      else if (b.x1 > parent.x1 - inset) dx = parent.x1 - inset - b.x1;
+      if (b.y0 < parent.y0 + inset) dy = parent.y0 + inset - b.y0;
+      else if (b.y1 > parent.y1 - inset) dy = parent.y1 - inset - b.y1;
+      if (dx || dy) shiftTree(b, dx, dy);
+    }
+    let overlap = 0;
+    for (const list of children.values()) {
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          const a = list[i];
+          const b = list[j];
+          const ox = Math.min(a.x1, b.x1) + FOLDER_GAP - Math.max(a.x0, b.x0);
+          const oy = Math.min(a.y1, b.y1) + FOLDER_GAP - Math.max(a.y0, b.y0);
+          if (ox > 0 && oy > 0) overlap = Math.max(overlap, Math.min(ox, oy));
+        }
+      }
+    }
+    let move = overlap;
+    for (const b of bodies) {
+      const prev = before.get(b.key);
+      const dx = b.cx - prev.cx;
+      const dy = b.cy - prev.cy;
+      move = Math.max(move, Math.abs(dx), Math.abs(dy));
+      if (!cells[b.key]) continue;
+      for (const n of (this.nodes || [])) {
+        if (n.cellKey !== b.key) continue;
+        n.x += dx;
+        n.y += dy;
+      }
+    }
+    return move;
+  }
+
+  shiftFolder(box, dx, dy) {
+    if (!box || (!dx && !dy)) return;
+    const bodies = [...(this.frames || []), ...Object.values(this.cells || {})];
+    const shift = (b) => {
+      b.x0 += dx; b.x1 += dx; b.y0 += dy; b.y1 += dy;
+      b.cx += dx; b.cy += dy;
+      if (this.cells?.[b.key]) {
+        for (const n of (this.active || this.nodes || [])) {
+          if (n.cellKey === b.key) { n.x += dx; n.y += dy; }
+        }
+      }
+      for (const c of bodies) if (c.parentKey === b.key) shift(c);
+    };
+    shift(box);
   }
 
   // Folders mode gives every folder a fixed cell, laid out once and then held.
@@ -1584,25 +1809,30 @@ export class CodeGraphEngine extends React.Component {
     const ox = (this.w || 1200) / 2 - ext.w / 2, oy = (this.h || 800) / 2 - ext.h / 2;
 
     const cells = {}, frames = [];
-    const place = (node, x, y, depth) => {
+    const place = (node, x, y, depth, parentKey) => {
+      const body = {
+        key: node.key, label: node.label, color: node.color,
+        x0: x, y0: y, x1: x + node.w, y1: y + node.h,
+        cx: x + node.w / 2, cy: y + node.h / 2, depth,
+        parentKey: parentKey || null, vx: 0, vy: 0, fixed: false,
+      };
       if (node.kids) {
-        frames.push({
-          key: node.key, label: node.label, color: node.color,
-          x0: x, y0: y, x1: x + node.w, y1: y + node.h, depth,
-        });
+        frames.push(body);
         for (const k of node.kids) {
-          place(k, x + PAD + k.lx, y + PAD + HDR + k.ly, depth + 1);
+          place(k, x + PAD + k.lx, y + PAD + HDR + k.ly, depth + 1, node.key);
         }
         return;
       }
-      cells[node.key] = {
-        key: node.key, label: node.label, color: node.color, n: node.nodes.length,
-        x0: x, y0: y, x1: x + node.w, y1: y + node.h,
-        cx: x + node.w / 2, cy: y + node.h / 2, depth,
-      };
+      cells[node.key] = { ...body, n: node.nodes.length };
       for (const n of node.nodes) n.cellKey = node.key;
     };
-    for (const r of roots) place(r, ox + r.lx, oy + r.ly, 0);
+    for (const r of roots) place(r, ox + r.lx, oy + r.ly, 0, null);
+    const rootsPlaced = [...frames, ...Object.values(cells)].filter((b) => !b.parentKey);
+    const originN = rootsPlaced.length || 1;
+    this._folderOrigin = {
+      x: rootsPlaced.reduce((s, b) => s + b.cx, 0) / originN,
+      y: rootsPlaced.reduce((s, b) => s + b.cy, 0) / originN,
+    };
 
     this.cells = cells;
     this.frames = frames;
@@ -1836,7 +2066,47 @@ export class CodeGraphEngine extends React.Component {
       if (!focusMode && showGit && n.gitStatus === 'D') alpha *= 0.85;
       const folderFill = (!focusMode && showGit && !n.gitChanged && !peek) ? muteFolderColor(n.color) : n.color;
       const changed = showGit && (n.gitChanged || n.gitStatus);
-      if (n.isEndpoint) {
+      if (changed && !n.isEndpoint) {
+        const side = nodeSide(n);
+        const h = side / 2;
+        const rx = side * 0.22;
+        const x0 = n.x - h;
+        const y0 = n.y - h;
+        const fr = fillFractions(n.gitAdds, n.gitDels, n.lines, n.gitStatus);
+        const ringOn = n === this.hover || n === sel || n === labeled;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.roundRect(x0, y0, side, side, rx);
+        ctx.clip();
+        if (fr) {
+          ctx.fillStyle = INK.bg;
+          ctx.fillRect(x0, y0, side, side);
+          const gH = side * (fr.g || 0);
+          const rH = fr.r ? Math.max(side * fr.r, n.gitDels ? 2.5 / k : 0) : 0;
+          ctx.globalAlpha = alpha * 0.85;
+          if (gH) {
+            ctx.fillStyle = GIT.add;
+            ctx.fillRect(x0, y0 + side - gH, side, gH);
+          }
+          if (rH) {
+            ctx.globalAlpha = alpha * 0.9;
+            ctx.fillStyle = GIT.del;
+            ctx.fillRect(x0, y0 + side - gH - rH, side, rH);
+          }
+        } else {
+          ctx.globalAlpha = alpha * 0.16;
+          ctx.fillStyle = n.gcolor || '#8aa1ea';
+          ctx.fillRect(x0, y0, side, side);
+        }
+        ctx.restore();
+        ctx.beginPath();
+        ctx.roundRect(x0, y0, side, side, rx);
+        ctx.lineWidth = (ringOn ? 2.2 : 1.15) / k;
+        ctx.strokeStyle = ringOn ? '#e9e9ed' : 'rgba(255,255,255,0.45)';
+        ctx.globalAlpha = Math.max(alpha, 0.9);
+        ctx.stroke();
+      } else if (n.isEndpoint) {
         const gitFill = showGit && n.gitStatus === 'A' ? GIT.add
           : showGit && n.gitStatus === 'D' ? GIT.del
           : (!focusMode && showGit && !n.gitChanged && !peek ? folderFill : null);
